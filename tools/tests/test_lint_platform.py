@@ -145,6 +145,7 @@ let text = sender.draggingPasteboard.string(forType: .string)
     @unittest.skipUnless(os.name == "posix", "POSIX checkout symlinks")
     def test_absolute_paths_through_a_checkout_symlink(self):
         feature = "packages/Feature/Sources/Feature/Feature.swift"
+        baseline = len(lint.scan(self.root, [feature]))
         self.assertEqual(self.run_lint("--update-baseline")[0], 0)
         self.write(feature, FEATURE + "NSSound.beep()\n")
         self.write("packages/Feature/Other.swift", "NSSound.beep()\n")
@@ -166,7 +167,20 @@ let text = sender.draggingPasteboard.string(forType: .string)
             (checkout / feature).unlink()
             code, output = self.run_lint("--json", "--paths", str(alias / feature))
             self.assertEqual(code, 0)
-            self.assertEqual(json.loads(output)["fixed"], len(expected) - 1)
+            self.assertEqual(json.loads(output)["fixed"], baseline)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX checkout symlinks")
+    def test_checkout_alias_preserves_exclusions_and_rejects_external_file_links(self):
+        checkout = Path(self.root).resolve()
+        feature = checkout / "packages/Feature/Sources/Feature/Feature.swift"
+        excluded = Path("packages/PlatformMac/Excluded.swift")
+        (checkout / excluded).symlink_to(feature)
+        with tempfile.TemporaryDirectory() as directory:
+            alias = Path(directory) / "checkout"
+            alias.symlink_to(checkout, target_is_directory=True)
+            outside = Path(directory) / "Outside.swift"
+            outside.symlink_to(feature)
+            self.assertEqual(lint.selected_paths(self.root, [str(alias / excluded), str(outside)]), [])
 
     def test_path_filter_matches_the_full_scan_subset(self):
         spaced = "packages/Feature/Sources/Feature/Has Space.swift"

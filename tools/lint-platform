@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -123,12 +124,14 @@ def repo_path(root, path):
     absolute = path if os.path.isabs(path) else os.path.join(root, path)
     try:
         relative = os.path.relpath(os.path.normpath(absolute), root).replace(os.sep, "/")
-        if relative.startswith("../") and os.path.isabs(path):
-            root = os.path.realpath(root)
-            absolute = os.path.realpath(absolute)
-            relative = os.path.relpath(absolute, root).replace(os.sep, "/")
     except ValueError:
         return None
+    if os.name == "posix" and relative.startswith("../") and os.path.isabs(path):
+        checkout = os.path.realpath(root)
+        candidate = Path(os.path.normpath(absolute))
+        for parent in reversed(candidate.parents):
+            if os.path.realpath(parent) == checkout:
+                return candidate.relative_to(parent).as_posix()
     if relative == ".." or relative.startswith("../"):
         return None
     if os.name == "nt":
