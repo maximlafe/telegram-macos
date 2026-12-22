@@ -44,6 +44,60 @@ class SilentReport(tgprecommit.Report):
         self.rows.append((name, status, list(details)))
 
 
+class PrecommitPathTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        root = mock.patch.object(tgprecommit, "ROOT", directory.name)
+        root.start()
+        self.addCleanup(root.stop)
+        self.git("init", "-q")
+        self.git("config", "core.quotePath", "true")
+        self.original = "Начало.loom"
+        (self.root / self.original).write_text("let value = 1\n" * 10, encoding="utf-8")
+        self.git("add", "--", self.original)
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--no-gpg-sign", "-qm", "Initial")
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.root, check=True)
+
+    def test_staged_rename_keeps_both_paths_and_dispatches_skin_checks(self):
+        renamed = "Экран.loom"
+        self.git("mv", self.original, renamed)
+        with (self.root / renamed).open("a", encoding="utf-8") as file:
+            file.write("// added\n")
+        self.git("add", "--", renamed)
+        change = tgprecommit.Change("staged", None, [])
+        self.assertEqual(change.paths((".loom",)), [renamed])
+        self.assertEqual(change.entries[0]["old_path"], self.original)
+        self.assertEqual(change.added_lines(renamed), [(11, "// added")])
+        with mock.patch.object(tgprecommit, "run_tool") as run:
+            tgprecommit.check_skin_branches(change, SilentReport())
+        run.assert_called_once()
+
+    def test_worktree_and_base_keep_tracked_and_untracked_paths(self):
+        (self.root / self.original).write_text("let value = 2\n", encoding="utf-8")
+        untracked = "界面.loomb"
+        (self.root / untracked).write_bytes(b"")
+        for mode, base in (("worktree", None), ("base", "HEAD")):
+            with self.subTest(mode=mode):
+                change = tgprecommit.Change(mode, base, [])
+                self.assertEqual(change.paths(), [self.original, untracked])
+                report = SilentReport()
+                tgprecommit.check_forbidden(change, report)
+                self.assertTrue(report.failed)
+                self.assertIn(untracked, report.rows[0][2][0])
+
+    def test_added_lines_are_limited_to_the_literal_filename(self):
+        selected = "Page[1].swift"
+        (self.root / selected).write_text("let x = 1\n", encoding="utf-8")
+        (self.root / "Page1.swift").write_text("// unrelated\n", encoding="utf-8")
+        self.git("add", "--all")
+        change = tgprecommit.Change("staged", None, [])
+        self.assertEqual(change.added_lines(selected), [(1, "let x = 1")])
+
+
 class PrecommitTests(unittest.TestCase):
     def test_comment_detection_ignores_strings_and_markers(self):
         problem = tgprecommit.comment_problem
