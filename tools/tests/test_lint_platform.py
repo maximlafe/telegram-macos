@@ -142,6 +142,32 @@ let text = sender.draggingPasteboard.string(forType: .string)
         self.write("packages/Feature/Sources/Feature/Item1.swift", FEATURE)
         self.assertEqual(lint.candidate_files(self.root, [selected]), [selected])
 
+    @unittest.skipUnless(os.name == "posix", "POSIX checkout symlinks")
+    def test_absolute_paths_through_a_checkout_symlink(self):
+        feature = "packages/Feature/Sources/Feature/Feature.swift"
+        self.assertEqual(self.run_lint("--update-baseline")[0], 0)
+        self.write(feature, FEATURE + "NSSound.beep()\n")
+        self.write("packages/Feature/Other.swift", "NSSound.beep()\n")
+        expected = [use for use in lint.scan(self.root) if use["path"] == feature]
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(self.root).resolve()
+            alias = Path(directory) / "linked checkout"
+            alias.symlink_to(checkout, target_is_directory=True)
+            outside = Path(directory) / "packages/Feature/Other.swift"
+            outside.parent.mkdir(parents=True)
+            outside.write_text("NSCursor.arrow.set()\n", encoding="utf-8")
+            for root, source in ((checkout, alias), (alias, checkout)):
+                with self.subTest(root=root):
+                    paths = [str(source / feature), str(outside)]
+                    self.assertEqual(lint.scan(str(root), paths), expected)
+            code, output = self.run_lint("--json", "--paths", str(alias / feature))
+            self.assertEqual(code, 1)
+            self.assertEqual([entry["service"] for entry in json.loads(output)["new"]], ["sounds"])
+            (checkout / feature).unlink()
+            code, output = self.run_lint("--json", "--paths", str(alias / feature))
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(output)["fixed"], len(expected) - 1)
+
     def test_path_filter_matches_the_full_scan_subset(self):
         spaced = "packages/Feature/Sources/Feature/Has Space.swift"
         untracked = "packages/Feature/Sources/Feature/Untracked.swift"

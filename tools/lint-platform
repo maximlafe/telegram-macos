@@ -123,6 +123,10 @@ def repo_path(root, path):
     absolute = path if os.path.isabs(path) else os.path.join(root, path)
     try:
         relative = os.path.relpath(os.path.normpath(absolute), root).replace(os.sep, "/")
+        if relative.startswith("../") and os.path.isabs(path):
+            root = os.path.realpath(root)
+            absolute = os.path.realpath(absolute)
+            relative = os.path.relpath(absolute, root).replace(os.sep, "/")
     except ValueError:
         return None
     if relative == ".." or relative.startswith("../"):
