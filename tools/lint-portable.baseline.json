@@ -167,7 +167,7 @@
     "packages/WidgetRenderXPC/Sources/WidgetRenderXPC/RemoteWidgetRenderer.swift": ["AppKit", "QuartzCore"],
     "packages/WidgetRenderXPC/Sources/WidgetRenderXPC/RemoteWidgetView.swift": ["AppKit", "QuartzCore"]
   },
-  "drawing_total": 588,
+  "drawing_total": 584,
   "drawing": {
     "packages/AIAssistantUI/Sources/AIAssistantUI/AIDuckFrost.swift": {"CoreGraphics": 1, "types": 1},
     "packages/AIAssistantUI/Sources/AIAssistantUI/AIDuckRemote.swift": {"CoreGraphics": 1},
@@ -230,8 +230,6 @@
     "packages/ImageCanvasUI/Sources/ImageCanvasUI/EditImageCutoutController.swift": {"CoreGraphics": 1, "types": 1},
     "packages/ImageCanvasUI/Sources/ImageCanvasUI/EditImageExport.swift": {"CoreGraphics": 1, "types": 2},
     "packages/ImageCanvasUI/Sources/ImageCanvasUI/EditVideoExport.swift": {"CoreImage": 1, "types": 16},
-    "packages/ImageCanvasUI/Sources/ImageCanvasUI/EditVideoPreview.swift": {"CoreImage": 1, "types": 1},
-    "packages/ImageCanvasUI/Sources/ImageCanvasUI/EditVideoToolsSession.swift": {"CoreImage": 1, "types": 4},
     "packages/ImageDecodeXPC/Sources/ImageDecodeServer/ImageDecodePDFEncodedStreams.swift": {"CoreGraphics": 1},
     "packages/ImageDecodeXPC/Sources/ImageDecodeServer/ImageDecodePDFResources.swift": {"CoreGraphics": 1},
     "packages/ImageDecodeXPC/Sources/ImageDecodeServer/ImageDecodeService.swift": {"CoreGraphics": 1, "types": 2},
