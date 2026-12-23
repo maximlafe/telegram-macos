@@ -171,7 +171,7 @@
     "packages/WidgetRenderXPC/Sources/WidgetRenderXPC/RemoteWidgetRenderer.swift": ["AppKit", "QuartzCore"],
     "packages/WidgetRenderXPC/Sources/WidgetRenderXPC/RemoteWidgetView.swift": ["AppKit", "QuartzCore"]
   },
-  "drawing_total": 596,
+  "drawing_total": 595,
   "drawing": {
     "packages/AIAssistantUI/Sources/AIAssistantUI/AIDuckFrost.swift": {"CoreGraphics": 1, "types": 1},
     "packages/AIAssistantUI/Sources/AIAssistantUI/AIDuckRemote.swift": {"CoreGraphics": 1},
@@ -220,7 +220,6 @@
     "packages/EntertainmentUI/Sources/EntertainmentUI/EmojiesLoomSession.swift": {"types": 6},
     "packages/EntertainmentUI/Sources/EntertainmentUI/ReactionPickerReveal.swift": {"QuartzCore": 1, "types": 5},
     "packages/EntertainmentUI/Sources/EntertainmentUI/ReactionsWindowController.swift": {"types": 4},
-    "packages/EntertainmentUI/Sources/PickerHitTest/PickerHitTest.swift": {"CoreGraphics": 1},
     "packages/FeatureScreensUI/Sources/FeatureScreensUI/LocationUI/LocationPinAnnotationView.swift": {"types": 4},
     "packages/FeatureScreensUI/Sources/FeatureScreensUI/MediaRecorderUI/VideoRecorderSession.swift": {"types": 2},
     "packages/FoundationUtils/Sources/FoundationUtils/Geometry.swift": {"CoreGraphics": 1},

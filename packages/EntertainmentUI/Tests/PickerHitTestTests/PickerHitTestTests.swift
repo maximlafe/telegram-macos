@@ -1,20 +1,28 @@
 import XCTest
 import PickerHitTest
-#if canImport(CoreGraphics)
-import CoreGraphics
-#endif
 
 final class PickerHitTestTests: XCTestCase {
+    private typealias Frame = (x: Range<Double>, y: Range<Double>)
+
     private struct Cell {
         let key: String?
-        var frame = CGRect(x: 0, y: 0, width: 20, height: 20)
+        var frame: Frame = (0..<20, 0..<20)
         var children: [Cell] = []
     }
 
-    private func hit(_ cells: [Cell], x: CGFloat = 10, prefix: String? = nil, resolve: (String) -> String? = { $0 }) -> String? {
-        pickerHit(at: CGPoint(x: x, y: 5), visible: CGRect(x: 5, y: 0, width: 25, height: 20),
-                  root: Cell(key: nil, children: cells), cellPrefix: prefix, mediaKey: \.key,
-                  frame: \.frame, children: \.children, resolve: resolve)
+    private func hit(_ cells: [Cell], x: Double = 10, y: Double = 5, prefix: String? = nil, resolve: (String) -> String? = { $0 }) -> String? {
+        let visible: Frame = (5..<30, 0..<20)
+        return pickerHit(visible: visible, root: Cell(key: nil, children: cells), cellPrefix: prefix, mediaKey: \.key,
+                         frame: \.frame, contains: { $0.x.contains(x) && $0.y.contains(y) }, children: \.children, resolve: resolve)
+    }
+
+    func testClippingSkipsTheTree() {
+        func root() -> Cell {
+            XCTFail("The point is outside the viewport")
+            return Cell(key: nil)
+        }
+        XCTAssertNil(pickerHit(visible: (0..<10, 0..<10) as Frame, root: root(), cellPrefix: nil, mediaKey: \.key,
+                               frame: \.frame, contains: { _ in false }, children: \.children, resolve: { $0 }))
     }
 
     func testClippingAndEmptyTree() {
@@ -37,8 +45,16 @@ final class PickerHitTestTests: XCTestCase {
         XCTAssertEqual(tried, ["missing", "emoji"])
     }
 
+    func testSharedEdgeBelongsToTheNextCellAndTheViewportClipsItsBottom() {
+        let upper = Cell(key: "upper", frame: (5..<25, 0..<10.5))
+        let lower = Cell(key: "lower", frame: (5..<25, 10.5..<25.5))
+        XCTAssertEqual(hit([upper, lower], y: 10.25), "upper")
+        XCTAssertEqual(hit([upper, lower], y: 10.5), "lower")
+        XCTAssertNil(hit([upper, lower], y: 20))
+    }
+
     func testMissedCellPassesToItsChildrenAndLaterSiblings() {
-        let right = CGRect(x: 20, y: 0, width: 10, height: 20)
+        let right: Frame = (20..<30, 0..<20)
         let missed = Cell(key: "left", children: [Cell(key: "child", frame: right)])
         XCTAssertEqual(hit([missed], x: 25), "child")
         XCTAssertEqual(hit([Cell(key: "left"), Cell(key: "right", frame: right)], x: 25), "right")
@@ -52,7 +68,7 @@ final class PickerHitTestTests: XCTestCase {
 
     func testAxisLockHoldsFromTheFirstMovementUntilTheGestureEnds() {
         var lock = PickerAxisLock()
-        func swallows(_ dx: CGFloat, _ dy: CGFloat, starts: Bool = false, ends: Bool = false) -> Bool {
+        func swallows(_ dx: Double, _ dy: Double, starts: Bool = false, ends: Bool = false) -> Bool {
             lock.swallows(dx: dx, dy: dy, starts: starts, ends: ends)
         }
         XCTAssertFalse(swallows(0, 0, starts: true))

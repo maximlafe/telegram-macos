@@ -53,11 +53,12 @@ final class PickerPressPreview: QuickPreviewSource {
 
     private func hit<T>(at point: NSPoint, resolve: (String) -> T?) -> T? {
         guard let view, let plan else { return nil }
+        let local = LoomPoint(view.convert(point, from: nil))
         return pickerHit(
-            at: view.convert(point, from: nil), visible: view.visibleRect, root: view.runtime.root,
+            visible: LoomRect(view.visibleRect), root: view.runtime.root,
             cellPrefix: plan.cellAnchor ? StickerGridMedia.mediaPrefix + "c:" : nil,
-            mediaKey: { $0.kind == .media ? $0.style.image : nil }, frame: view.rect(of:),
-            children: \.children, resolve: resolve
+            mediaKey: { $0.kind == .media ? $0.style.image : nil }, frame: { LoomRect(view.rect(of: $0)) },
+            contains: { $0.contains(local) }, children: \.children, resolve: resolve
         )
     }
 

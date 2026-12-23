@@ -1,16 +1,11 @@
-#if canImport(CoreGraphics)
-import CoreGraphics
-#endif
-import Foundation
-
-package func pickerHit<Node, Result>(
-    at point: CGPoint, visible: CGRect, root: @autoclosure () -> Node, cellPrefix: String?,
-    mediaKey: (Node) -> String?, frame: (Node) -> CGRect, children: (Node) -> [Node],
+package func pickerHit<Node, Rect, Result>(
+    visible: Rect, root: @autoclosure () -> Node, cellPrefix: String?,
+    mediaKey: (Node) -> String?, frame: (Node) -> Rect, contains: (Rect) -> Bool, children: (Node) -> [Node],
     resolve: (String) -> Result?
 ) -> Result? {
-    guard visible.contains(point) else { return nil }
+    guard contains(visible) else { return nil }
     func visit(_ node: Node) -> Result? {
-        if let key = mediaKey(node), cellPrefix.map({ key.hasPrefix($0) }) ?? true, frame(node).contains(point) {
+        if let key = mediaKey(node), cellPrefix.map({ key.hasPrefix($0) }) ?? true, contains(frame(node)) {
             return resolve(key)
         }
         for child in children(node) {
@@ -26,7 +21,7 @@ package struct PickerAxisLock {
 
     package init() {}
 
-    package mutating func swallows(dx: CGFloat, dy: CGFloat, starts: Bool, ends: Bool) -> Bool {
+    package mutating func swallows<Delta: BinaryFloatingPoint>(dx: Delta, dy: Delta, starts: Bool, ends: Bool) -> Bool {
         if starts { horizontal = nil }
         if horizontal == nil, dx != 0 || dy != 0 { horizontal = abs(dx) > abs(dy) }
         defer { if ends { horizontal = nil } }
