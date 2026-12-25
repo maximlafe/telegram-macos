@@ -1,0 +1,46 @@
+name: Windows document and image helpers with native SwiftPM resources
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/check-windows-native.yml]
+permissions:
+  contents: read
+jobs:
+  icons:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 839461c8a7dd2570875d13e4a8ebf814597b3803
+          persist-credentials: false
+      - name: Fetch pinned Loom
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --depth 1 -- packages/Loom
+          git submodule status packages/Loom
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Check packaged document resources and run the process tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version
+          flags=(--build-system native --package-path packages/DocumentXPC -c release -Xswiftc -enable-testing -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH)
+          swift build "${flags[@]}" --build-tests
+          products=$(cygpath -u "$(swift build "${flags[@]}" --show-bin-path | tr -d '\r')")
+          find "$products" -iname '*SwiftMath*' -o -iname 'latinmodern-math.*' | sed -n '1,40p'
+          test -f "$products/SwiftMath_SwiftMath.resources/latinmodern-math.otf"
+          test -f "$products/SwiftMath_SwiftMath.resources/latinmodern-math.plist"
+          swift test "${flags[@]}" --skip-build --filter DocumentProcessTests 2>&1 | tee document.log
+          grep -E "testSizedIconSelectsOneFrameAndHonorsTheBitmapMask.*passed" document.log
