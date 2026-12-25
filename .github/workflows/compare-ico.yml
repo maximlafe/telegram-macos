@@ -50,13 +50,14 @@ jobs:
           function build_module() {
             local name="$1" path="$2"
             shift 2
-            swiftc -emit-module -emit-library -module-name "$name" -I . -L . "$@" "$path"/*.swift
+            swiftc -emit-module -emit-library -module-name "$name" -package-name "$name" -I . -L . "$@" "$path"/*.swift
           }
           build_module DocumentRecords packages/DocumentXPC/Sources/DocumentRecords
           build_module LoomWireBytes packages/Loom/Sources/LoomWireBytes
           build_module DocumentIcons packages/DocumentXPC/Sources/DocumentIcons -lDocumentRecords -lLoomWireBytes
           cat > main.swift <<'SWIFT'
           import DocumentIcons
+          import DocumentRecords
           import ImageIO
           import Foundation
           func word(_ n: Int, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(truncatingIfNeeded: n >> ($0*8)) } }
@@ -95,6 +96,7 @@ jobs:
           set -euo pipefail
           mkdir -p submodules/libwebp/SharedHeaders/libwebp/include
           tar -xzf core-xprojects/libwebp/libwebp-1.6.0.tar.gz --strip-components=2 -C submodules/libwebp/SharedHeaders/libwebp/include libwebp-1.6.0/src/webp
+          cp submodules/libwebp/SharedHeaders/libwebp/include/webp/*.h submodules/libwebp/SharedHeaders/libwebp/include/
           for target in ImageDecodeXPC ImageDecodeServer; do
             swift build --package-path packages/ImageDecodeXPC --target "$target" --build-system native -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types
           done
