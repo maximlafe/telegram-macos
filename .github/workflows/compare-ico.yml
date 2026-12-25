@@ -1,0 +1,100 @@
+name: Compare local ICO frames with ImageIO and build native Mac targets
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/compare-ico.yml]
+permissions:
+  contents: read
+jobs:
+  icons:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          ref: 7edd223938a163ea9bd06165f0cdac13b8ff18ec
+          persist-credentials: false
+      - name: Fetch pinned Loom
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --depth 1 -- packages/Loom
+          git submodule status packages/Loom
+      - name: Compare both native manifests with the parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          swift --version
+          for package in ImageDecodeXPC DocumentXPC; do
+            folder=packages/$package
+            swift package --package-path "$folder" dump-package > after.json
+            git show HEAD^:"$folder/Package.swift" > "$folder/Package.swift"
+            swift package --package-path "$folder" dump-package > before.json
+            git show HEAD:"$folder/Package.swift" > "$folder/Package.swift"
+            diff -u before.json after.json
+            echo "Native $package manifest matches the parent"
+          done
+          git diff --exit-code
+      - name: Exercise the shared icon reader against Apple's native decoder
+        shell: bash
+        run: |
+          set -euo pipefail
+          function build_module() {
+            local name="$1" path="$2"
+            shift 2
+            swiftc -emit-module -emit-library -module-name "$name" -I . -L . "$@" "$path"/*.swift
+          }
+          build_module DocumentRecords packages/DocumentXPC/Sources/DocumentRecords
+          build_module LoomWireBytes packages/Loom/Sources/LoomWireBytes
+          build_module DocumentIcons packages/DocumentXPC/Sources/DocumentIcons -lDocumentRecords -lLoomWireBytes
+          cat > main.swift <<'SWIFT'
+          import DocumentIcons
+          import ImageIO
+          import Foundation
+          func word(_ n: Int, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(truncatingIfNeeded: n >> ($0*8)) } }
+          func icon(_ sizes: [Int]) -> Data {
+              var offsets = [UInt8](), frames = [UInt8]()
+              for size in sizes {
+                  let pixels = Array(repeating: [UInt8](arrayLiteral: 4,12,190,255), count: size * size).flatMap { $0 }
+                  let mask = [UInt8](repeating: 0, count: ((size + 31)/32 * 4) * size)
+                  let fields = [40,size,2 * size,0x00200001,0,pixels.count,0,0,0,0]
+                  let bytes = fields.flatMap { word($0,4) } + pixels + mask
+                  offsets += [UInt8(truncatingIfNeeded: size),UInt8(truncatingIfNeeded: size),0,0,1,0,32,0] + word(bytes.count,4) + word(6 + sizes.count * 16 + frames.count,4)
+                  frames += bytes
+              }
+              return Data([0,0,1,0] + word(sizes.count,2) + offsets + frames)
+          }
+          for sizes in [[16],[16,32,64],[64,32,16],[256,128]] {
+              let data = icon(sizes)
+              let name = "fixture-" + sizes.map(String.init).joined(separator:"-") + ".ico"
+              try data.write(to: URL(fileURLWithPath:name))
+              guard let source = CGImageSourceCreateWithData(data as CFData, nil), let icon = PortableIcon(data) else { fatalError(name) }
+              precondition(CGImageSourceGetType(source) as String? == "com.microsoft.ico")
+              precondition(icon.count == CGImageSourceGetCount(source))
+              for n in 0..<icon.count {
+                  let native = CGImageSourceCreateImageAtIndex(source, n, nil)!
+                  let local = icon.preview(fitting: nil, pixelLimit: 65536, frameIndex: n)!
+                  precondition(native.width == local.width && native.height == local.height)
+                  precondition(Array(local.data.prefix(4)) == [190, 12, 4, 255])
+                  print(name, n, local.width, local.height, "OK")
+              }
+          }
+          SWIFT
+          swiftc -I . -L . -lDocumentIcons -lDocumentRecords -lLoomWireBytes main.swift -o compare
+          DYLD_LIBRARY_PATH="$PWD" ./compare
+      - name: Build the native Mac image client and server
+        run: |
+          set -euo pipefail
+          mkdir -p submodules/libwebp/SharedHeaders/libwebp/include
+          tar -xzf core-xprojects/libwebp/libwebp-1.6.0.tar.gz --strip-components=2 -C submodules/libwebp/SharedHeaders/libwebp/include libwebp-1.6.0/src/webp
+          for target in ImageDecodeXPC ImageDecodeServer; do
+            swift build --package-path packages/ImageDecodeXPC --target "$target" --build-system native -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types
+          done
