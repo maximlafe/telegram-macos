@@ -1,0 +1,124 @@
+name: Compare the complete ImageDecodeTIFFTests suite on the base and 12-bit revisions
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/tiff12-mac-pair.yml]
+permissions:
+  contents: read
+jobs:
+  pair:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f75038cb3a3084258da15736a82a7c8c5ee3e45f
+          persist-credentials: false
+          fetch-depth: 2
+          sparse-checkout: |
+            packages/ImageDecodeXPC/Sources/ImageDecodeTIFF
+            packages/ImageDecodeXPC/Sources/ImageDecodeValidation
+            packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests
+            packages/BoundedInflate/Sources/BoundedInflate
+      - name: Run both isolated XCTest suites and verify the 12-bit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          git rev-parse HEAD HEAD^
+          test "$(git rev-parse HEAD)" = f75038cb3a3084258da15736a82a7c8c5ee3e45f
+          test "$(git rev-parse HEAD^)" = b5e7f60bd64b0a416ab1e1eb72421b709f851a33
+          for editor in /Applications/Xcode_27*.app; do
+            if [[ -d "$editor" && "$editor" != *beta* && "$editor" != *Release_Candidate* ]]; then
+              export DEVELOPER_DIR="$editor/Contents/Developer"
+            fi
+          done
+          xcodebuild -version
+          swift --version
+          mkdir -p "$RUNNER_TEMP/base-files"
+          git archive HEAD^ packages/ImageDecodeXPC/Sources/ImageDecodeTIFF packages/ImageDecodeXPC/Sources/ImageDecodeValidation packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests packages/BoundedInflate/Sources/BoundedInflate | tar -xf - -C "$RUNNER_TEMP/base-files"
+          cat > "$RUNNER_TEMP/mac_pair.py" <<'PYTHON'
+          """Run both complete XCTest suites in independent temporary Swift packages."""
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+
+          MANIFEST = """// swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(name: "TIFFComparison", platforms: [.macOS(.v12)], targets: [
+              .target(name: "BoundedInflate"),
+              .target(name: "ImageDecodeValidation"),
+              .target(name: "ImageDecodeTIFF", dependencies: ["ImageDecodeValidation", "BoundedInflate"]),
+              .testTarget(name: "ImageDecodeTIFFTests", dependencies: ["ImageDecodeTIFF"])
+          ])
+          """
+          NEW = {"testTwelveBitRowsStartOnAByteBoundary", "testTwelveBitStripsAndUnsupportedCombinations"}
+          CHANGED = {"testSamplesOfEveryDepthInBothByteOrders", "testUnsupportedAndOversizedFilesAreRefused"}
+          BMP = 'WindowsBitmapTests.testV4V5AlphaAndColorSpaceMatchImageIO'
+          KNOWN = {"V4 32bpp BI_RGB alpha", "V4 32bpp BI_RGB zero-A", "V4 32bpp zero-A explicit", "V5 Win color space"}
+
+
+          def prepare(root, work):
+              for package, target in [('BoundedInflate', 'BoundedInflate'), ('ImageDecodeXPC', 'ImageDecodeValidation'), ('ImageDecodeXPC', 'ImageDecodeTIFF')]:
+                  shutil.copytree(root / 'packages' / package / 'Sources' / target, work / 'Sources' / target)
+              folder = work / 'Tests' / 'ImageDecodeTIFFTests'
+              shutil.copytree(root / 'packages/ImageDecodeXPC/Tests/ImageDecodeTIFFTests', folder)
+              (work / 'Package.swift').write_text(MANIFEST)
+              source = folder / 'WindowsBitmapTests.swift'
+              text = source.read_text()
+              for var in ['result.pixels', 'buffer']:
+                  pattern = 'stride(from: 0, to: ' + var + '.count, by: 4).map {'
+                  assert text.count(pattern) == 1 and text.count(var + '[$0') == 4
+                  text = text.replace(pattern, pattern + ' (i: Int) -> [UInt8] in').replace(var + '[$0', var + '[i')
+              source.write_text(text)
+              print("Explicit Int and UInt8 annotations in the temporary WindowsBitmapTests copy only.", flush=True)
+
+
+          def inspect(version, output, status):
+              candidate = version == 'candidate'
+              count = 41 if candidate else 39
+              # XCTest prints Objective-C selectors on macOS, and dotted test names on Linux.
+              cases = re.findall(r"Test Case '(?:-\[ImageDecodeTIFFTests\.)?(\w+)[. ](test\w+)\]?' (passed|failed|skipped)\b", output)
+              results = {suite + '.' + method: result for suite, method, result in cases}
+              assert len(cases) == len(results) == count, (version, len(cases), len(results), count)
+              errors = [line.split(': error: ', 1)[1] for line in output.splitlines() if ': error: ' in line]
+              assert len(errors) == output.count(': error: ')
+              prefix = '-[ImageDecodeTIFFTests.WindowsBitmapTests testV4V5AlphaAndColorSpaceMatchImageIO] : failed - ImageIO refused '
+              assert all(e.startswith(prefix) and e[len(prefix):] in KNOWN for e in errors), errors
+              assert len(errors) == len(set(errors))
+              assert re.search(r'Executed ' + str(count) + r' tests, with ' + str(len(errors)) + r' failures? \(0 unexpected\)', output)
+              assert status == (1 if errors else 0), (version, status)
+              assert {name: state for name, state in results.items() if state != 'passed'} == ({BMP: 'failed'} if errors else {})
+              for name in sorted(CHANGED | (NEW if candidate else set())):
+                  assert results.get('TIFFPictureTests.' + name) == 'passed', name
+                  print('VERIFIED', version, name, 'passed', flush=True)
+              print('CHECK', version, count, 'tests, BMP assertions', sorted(errors), flush=True)
+              return set(results), sorted(errors)
+
+
+          def run(version, root):
+              with tempfile.TemporaryDirectory(prefix='tiff12-' + version + '-') as folder:
+                  work = Path(folder)
+                  prepare(root, work)
+                  print('RUN', version, flush=True)
+                  flags = ['--build-system', 'native'] if sys.platform == 'linux' else []
+                  result = subprocess.run(['swift', 'test', '-c', 'debug', '-j', '3', *flags], cwd=work, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, text=True)
+                  print(result.stdout, flush=True)
+                  return inspect(version, result.stdout, result.returncode)
+
+
+          if __name__ == '__main__':
+              original, old_errors = run('base', Path(sys.argv[1]))
+              changed, new_errors = run('candidate', Path(sys.argv[2]))
+              assert changed == original | {'TIFFPictureTests.' + name for name in NEW}
+              assert old_errors == new_errors, (old_errors, new_errors)
+              print('RESULT 39 base tests, 41 candidate tests, both new 12-bit tests passed, no new failures.')
+              if old_errors:
+                  print('The same', len(old_errors), 'BMP assertion failures remain on both revisions.')
+          PYTHON
+          python3 -B "$RUNNER_TEMP/mac_pair.py" "$RUNNER_TEMP/base-files" "$GITHUB_WORKSPACE"
