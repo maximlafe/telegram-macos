@@ -1,0 +1,61 @@
+name: Local ICO and document icons
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/check-ico.yml]
+permissions:
+  contents: read
+jobs:
+  icons:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04, macos-26-intel]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7edd223938a163ea9bd06165f0cdac13b8ff18ec
+          persist-credentials: false
+      - name: Fetch pinned Loom
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --depth 1 -- packages/Loom
+          git submodule status packages/Loom
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Install Swift signing keys
+        if: runner.os == 'Linux'
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.4.4'
+      - name: Run both isolated helper suites in Release
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version
+          rustup update stable --no-self-update
+          rustup default stable
+          python tools/test-linux-parsers ImageDecodeProcessTests DocumentProcessTests
+      - name: Check native macOS targets and run shared tests
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          swift --version
+          for package in ImageDecodeXPC DocumentXPC; do
+            swift package --package-path "packages/$package" dump-package > "$package.json"
+            python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert not any(t["name"] in ("DocumentIcons", "DocumentPortableServer", "ImageDecodeService") for t in p["targets"]); print([t["name"] for t in p["targets"]])' "$package.json"
+            LOOM_PORTABLE=1 swift test --package-path "packages/$package" --build-system native -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types
+          done
