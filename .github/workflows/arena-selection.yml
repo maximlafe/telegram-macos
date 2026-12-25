@@ -1,0 +1,102 @@
+name: Compare chat-selection memory and pictures on one Intel Mac
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/arena-selection.yml]
+permissions:
+  contents: read
+jobs:
+  selection:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: macos-26-intel
+    timeout-minutes: 75
+    env:
+      BASE: fe095f752eeb471941e23c769666250371db29b3
+      FIX: 0d00551ad0b6dbe25446ee8b6de37483eb0ebc6a
+      LOOM_BENCH: '1'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: maximlafe/Loom
+          ref: 0d00551ad0b6dbe25446ee8b6de37483eb0ebc6a
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the two revisions and build their common Swift benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          test "$(git rev-parse HEAD)" = "$FIX"
+          test "$(git diff --name-only "$BASE" "$FIX")" = Devkit/gpui/src/v2/paint/cache.rs
+          sw_vers
+          xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+          swift --version
+          build=(swift build -c release --scratch-path .build/bench --product LoomLayoutBench)
+          "${build[@]}" > "$RUNNER_TEMP/bench-build.log" 2>&1 || { tail -100 "$RUNNER_TEMP/bench-build.log"; exit 1; }
+          echo "BENCH=$("${build[@]}" --show-bin-path)/LoomLayoutBench" >> "$GITHUB_ENV"
+      - name: Build one Release renderer per revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          for rev in "$BASE" "$FIX"; do
+            git switch --detach "$rev"
+            bash Devkit/gpui/build.sh release
+            mkdir -p "$RUNNER_TEMP/$rev"
+            ditto Devkit/gpui/target/LoomGPUI.bundle "$RUNNER_TEMP/$rev/LoomGPUI.bundle"
+            codesign --verify "$RUNNER_TEMP/$rev/LoomGPUI.bundle"
+          done
+          if cmp -s "$RUNNER_TEMP/$BASE/LoomGPUI.bundle/Contents/MacOS/LoomGPUI" "$RUNNER_TEMP/$FIX/LoomGPUI.bundle/Contents/MacOS/LoomGPUI"; then exit 1; fi
+      - name: Run both revisions in alternating order and compare pictures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/results"
+          pair() {
+            local rev="$1" label="$2"
+            shift 2
+            git switch --detach "$rev"
+            export LOOM_GPUI_BUNDLE="$RUNNER_TEMP/$rev/LoomGPUI.bundle"
+            if [[ "$label" == *1 ]]; then
+              mkdir -p "$RUNNER_TEMP/results/$label"
+              set -- --snapshots "$RUNNER_TEMP/results/$label"
+            fi
+            "$BENCH" --backend gpui --scenario chat-selection --runs 3 --frames 240 --json "$RUNNER_TEMP/results/$label.json" "$@"
+            python3 - "$RUNNER_TEMP/results/$label.json" "$label" <<'PY'
+          import json, sys
+          data=json.load(open(sys.argv[1]))
+          assert data['backend']=='gpui' and data['frames']==240 and data['runs']==3
+          s=data['scenarios']['chat-selection']
+          samples=[r['peakMegabytes'] for r in s['perRun']]
+          assert len(samples)==3 and min(samples)>0
+          print('SELECTION',sys.argv[2],data['commit'],samples,'median_MB',s['peakMegabytes'],'GPU_ms',s['gpuMsPerFrame'],'CPU_ms_p95',s['cpuMs']['p95'])
+          PY
+          }
+          pair "$BASE" base1
+          pair "$FIX" fix1
+          pair "$FIX" fix2
+          pair "$BASE" base2
+          cd "$RUNNER_TEMP/results"
+          python3 - <<'PY'
+          import hashlib, json, statistics, pathlib
+          def shots(label):
+              return {f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in pathlib.Path(label).rglob('*.png')}
+          def summary(label):
+              samples=[r['peakMegabytes'] for i in [1,2] for r in json.load(open(f'{label}{i}.json'))['scenarios']['chat-selection']['perRun']]
+              print('PEAK_MB',label,samples,'median',statistics.median(samples),'range',max(samples)-min(samples))
+              return statistics.median(samples)
+          base, fix=summary('base'),summary('fix')
+          print('CHANGE_PERCENT',round(100*(fix-base)/base,2))
+          a,b=shots('base1'),shots('fix1')
+          print('PICTURES',len(a),len(b),'different',sorted(k for k in a.keys()|b.keys() if a.get(k)!=b.get(k)))
+          assert len(a)==8 and a==b
+          PY
+      - name: Save the reports and pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chat-selection-intel
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
+          retention-days: 7
