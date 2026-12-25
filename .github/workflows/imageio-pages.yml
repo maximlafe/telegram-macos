@@ -1,0 +1,154 @@
+name: Check ImageIO page selection and local image formats
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/imageio-pages.yml]
+permissions: {}
+jobs:
+  compare:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: macos-26-intel
+    timeout-minutes: 8
+    steps:
+      - name: Record ImageIO sizes for marked and unmarked TIFF pages and standalone SVG
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          cd "$RUNNER_TEMP"
+          cat > Compare.swift <<'SWIFT'
+          import Foundation
+          #if os(macOS)
+          import CoreGraphics
+          import ImageIO
+          #else
+          import ImageDecodeTIFF
+          #endif
+          
+          struct Page {
+              let width: Int
+              let height: Int
+              let tag: Int
+              let value: UInt8
+              let mask: Bool
+          
+              init(_ width: Int, _ height: Int, _ tag: Int, _ value: UInt8, mask: Bool = false) {
+                  self.width = width
+                  self.height = height
+                  self.tag = tag
+                  self.value = value
+                  self.mask = mask
+              }
+          
+              var name: String { "\(width)x\(height)" }
+          }
+          
+          func tiff(_ pages: [Page], little: Bool) -> Data {
+              func number(_ value: Int, _ length: Int) -> [UInt8] {
+                  let bytes = (0 ..< length).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
+                  return little ? bytes : Array(bytes.reversed())
+              }
+              var bytes: [UInt8] = little ? [73, 73] : [77, 77]
+              bytes += number(42, 2) + number(8, 4)
+              for (index, page) in pages.enumerated() {
+                  let tags = 11
+                  let pixels = bytes.count + 2 + tags * 12 + 4
+                  let length = (page.mask ? (page.width + 7) / 8 : page.width) * page.height
+                  let next = index + 1 == pages.count ? 0 : pixels + length + (length & 1)
+                  bytes += number(tags, 2)
+                  func entry(_ tag: Int, _ type: Int, _ value: Int) {
+                      bytes += number(tag, 2) + number(type, 2) + number(1, 4)
+                      bytes += type == 3 ? number(value, 2) + [0, 0] : number(value, 4)
+                  }
+                  entry(254, 4, page.tag)
+                  entry(256, 4, page.width)
+                  entry(257, 4, page.height)
+                  entry(258, 3, page.mask ? 1 : 8)
+                  entry(259, 3, 1)
+                  entry(262, 3, page.mask ? 4 : 1)
+                  entry(273, 4, pixels)
+                  entry(277, 3, 1)
+                  entry(278, 4, page.height)
+                  entry(279, 4, length)
+                  entry(284, 3, 1)
+                  bytes += number(next, 4)
+                  precondition(bytes.count == pixels)
+                  bytes += [UInt8](repeating: page.value, count: length)
+                  if length & 1 != 0 { bytes.append(0) }
+              }
+              return Data(bytes)
+          }
+          
+          func inspect(_ data: Data) -> (String, String, String, String) {
+              var metadata: [String] = [], images: [String] = [], thumbnails: [String] = []
+              #if os(macOS)
+              let options = [kCGImageSourceShouldCache: false] as CFDictionary
+              guard let source = CGImageSourceCreateWithData(data as CFData, options) else {
+                  return ("rejected", "-", "-", "-")
+              }
+              let count = CGImageSourceGetCount(source)
+              for i in 0 ..< count {
+                  let fields = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [String: Any]
+                  let width = fields?[kCGImagePropertyPixelWidth as String] as? Int
+                  let height = fields?[kCGImagePropertyPixelHeight as String] as? Int
+                  if let width, let height { metadata.append("\(width)x\(height)") } else { metadata.append("nil") }
+                  let image = CGImageSourceCreateImageAtIndex(source, i, options)
+                  images.append(image.map { "\($0.width)x\($0.height)" } ?? "nil")
+                  let settings: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                                   kCGImageSourceCreateThumbnailWithTransform: false,
+                                                   kCGImageSourceThumbnailMaxPixelSize: max(width ?? 1, height ?? 1),
+                                                   kCGImageSourceShouldCache: false]
+                  let thumb = CGImageSourceCreateThumbnailAtIndex(source, i, settings as CFDictionary)
+                  thumbnails.append(thumb.map { "\($0.width)x\($0.height)" } ?? "nil")
+              }
+              #else
+              let bytes = [UInt8](data)
+              guard let first = TIFFPicture(bytes, page: 0) else { return ("rejected", "-", "-", "-") }
+              let count = first.pageCount
+              for i in 0 ..< count {
+                  guard let item = TIFFPicture(bytes, page: i) else {
+                      metadata.append("nil")
+                      images.append("nil")
+                      thumbnails.append("nil")
+                      continue
+                  }
+                  let size = "\(item.width)x\(item.height)"
+                  metadata.append(size)
+                  let pixels = item.premultipliedBGRA(width: item.width, height: item.height, isTurned: false,
+                                                     isCancelled: { false }, jpeg: { _, _, _ in nil })
+                  let rendered = pixels?.count == item.width * item.height * 4 ? size : "nil"
+                  images.append(rendered)
+                  thumbnails.append(rendered)
+              }
+              #endif
+              return (String(count), metadata.joined(separator: ","), images.joined(separator: ","), thumbnails.joined(separator: ","))
+          }
+          
+          let a = Page(8, 6, 0, 40), b = Page(10, 4, 0, 200)
+          let reduced = Page(2, 2, 1, 100), mask = Page(8, 6, 4, 0xAA, mask: true)
+          let cases: [(String, [Page])] = [
+              ("single", [a]), ("two-originals", [a, b]), ("reduced-last", [a, b, reduced]),
+              ("reduced-first", [reduced, a]), ("reduced-middle", [a, reduced, b]),
+              ("mask-middle", [a, mask, b]), ("mask-first", [mask, a, b]),
+              ("reduced-only", [reduced]), ("two-reduced", [reduced, Page(3, 2, 1, 160)]),
+              ("page-flag", [Page(8, 6, 2, 40), Page(2, 2, 3, 100), Page(10, 4, 2, 200)])
+          ]
+          let directory = CommandLine.arguments.dropFirst().first.map { URL(fileURLWithPath: $0, isDirectory: true) }
+          if let directory { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+          print("fixture\tIFDs(widthxheight/tag254)\tcount\tproperties\tfull\tthumbnail")
+          for little in [true, false] {
+              for (name, pages) in cases {
+                  let file = (little ? "le-" : "be-") + name
+                  let bytes = tiff(pages, little: little)
+                  if let directory { try bytes.write(to: directory.appendingPathComponent(file + ".tif")) }
+                  let result = inspect(bytes)
+                  let indices = pages.map { "\($0.name)/\($0.tag)" }.joined(separator: ",")
+                  print([file, indices, result.0, result.1, result.2, result.3].joined(separator: "\t"))
+              }
+          }
+          for prefix in ["", "xmlns=\"http://www.w3.org/2000/svg\" ", "version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\" "] {
+              let svg = Data("<svg \(prefix)width=\"8\" height=\"8\"><path d=\"M0 0h8v8z\"/></svg>".utf8)
+              print("standalone-svg", prefix, inspect(svg))
+          }
+          SWIFT
+          xcrun swift Compare.swift
