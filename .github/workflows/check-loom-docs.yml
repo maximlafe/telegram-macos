@@ -1,0 +1,33 @@
+name: Loom documentation examples with repository line endings
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/check-loom-docs.yml]
+permissions:
+  contents: read
+jobs:
+  docs:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: maximlafe/Loom
+          ref: a7c2832e92d97f776c69ba68db1cb645f47cea16
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Run the unmodified documentation tests on the Markdown bytes from git
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version
+          git ls-files --eol -- docs Sources/LoomCompiler/Docs | sed -n '1,10p'
+          git archive --format=tar HEAD -- docs Sources/LoomCompiler/Docs | tar -xf -
+          git ls-files --eol -- docs Sources/LoomCompiler/Docs | sed -n '1,10p'
+          git diff --exit-code --ignore-space-at-eol -- docs Sources/LoomCompiler/Docs
+          MSYS2_ARG_CONV_EXCL=/STACK: swift test -Xlinker /STACK:8388608 --filter DocsExampleTests 2>&1 | tee docs.log
+          grep -E "testEveryLoomExampleOfTheDocumentationCompiles.*passed" docs.log
