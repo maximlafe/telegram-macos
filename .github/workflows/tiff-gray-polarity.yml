@@ -1,0 +1,223 @@
+name: Check grayscale polarity in ImageIO and the JDK TIFF reader
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/tiff-gray-polarity.yml]
+permissions: {}
+jobs:
+  compare:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: macos-26-intel
+    timeout-minutes: 8
+    steps:
+      - name: Render paired grayscale inputs with multiple compression tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          swift --version
+          mkdir -p "$RUNNER_TEMP/grayscale"
+          cd "$RUNNER_TEMP/grayscale"
+          cat > samples.py <<'PYTHON'
+          """Small, independent classic TIFF writer for comparing grayscale polarity."""
+          from pathlib import Path
+          from itertools import product
+          from struct import pack
+          import hashlib
+          import sys
+          import zlib
+
+          CODECS = {1:'raw', 32773:'packbits', 5:'lzw', 8:'adobe', 32946:'legacy'}
+
+          def pack_row(values, bits, order):
+              if bits == 8:
+                  return bytes(values)
+              if bits == 16:
+                  return pack(order + 'H' * len(values), *values)
+              # Nibble shift through an accumulator, with each row separately byte-aligned.
+              buf = bytearray()
+              for i in range(0,len(values),2):
+                  a,b = values[i], values[i+1] if i+1 < len(values) else 0
+                  buf.extend([a>>4, (a & 15)<<4 | b>>8])
+                  if i+1 < len(values):
+                      buf.append(b & 255)
+              return bytes(buf)
+
+          def compress(rows, tag):
+              raw = b''.join(rows)
+              if tag == 1: return raw
+              if tag == 32773: return b''.join(bytes([len(row)-1])+row for row in rows)
+              if tag == 5:
+                  # Short literal-only LZW stream with ClearCode and EOI, no width changes.
+                  codes = [256, *raw, 257]
+                  assert len(codes) < 250
+                  nbits = 9*len(codes)
+                  packed = sum(n << (nbits-9*(i+1)) for i,n in enumerate(codes))
+                  return (packed << (-nbits%8)).to_bytes((nbits+7)//8,'big')
+              return zlib.compress(raw, 6)
+
+          def generate(bits, photo, order, tag, w):
+              h = 2 if w==5 else 3
+              rows_per_strip = h if w==5 else 1
+              maximum = (1 << bits) - 1
+              # The two photometric modes have identical sample bytes.
+              values = [0,1,(maximum+1)//2,maximum-1,maximum]
+              values.extend((i*997+103) % maximum for i in range(1,w*h-4))
+              assert len(values)==w*h
+              rows = [pack_row(values[y*w:(y+1)*w],bits,order) for y in range(h)]
+              strips = [compress(rows[i:i+rows_per_strip],tag) for i in range(0,h,rows_per_strip)]
+              # IFD at 8, followed by any arrays, followed by compressed payloads.
+              entries = [(256,4,[w]),(257,4,[h]),(258,3,[bits]),(259,3,[tag]),(262,3,[photo]),
+                         (273,4,[]),(277,3,[1]),(278,4,[rows_per_strip]),(279,4,list(map(len,strips))),(284,3,[1])]
+              array_at = 8+2+12*len(entries)+4
+              data_at = array_at + (8*len(strips) if len(strips)>1 else 0)
+              payload = bytearray()
+              for block in strips:
+                  entries[5][2].append(data_at+len(payload))
+                  payload.extend(block)
+                  if len(payload)%2: payload.append(0)
+              data = bytearray(pack(order+'2sHIH', b'II' if order=='<' else b'MM', 42,8,len(entries)))
+              overflow = bytearray()
+              for key,kind,vals in entries:
+                  blob = pack(order + ('H' if kind==3 else 'I')*len(vals), *vals)
+                  data += pack(order+'HHI',key,kind,len(vals))
+                  if len(blob)>4:
+                      data += pack(order+'I',array_at+len(overflow))
+                      overflow += blob
+                  else: data += blob.ljust(4,b'\0')
+              data += bytes(4)+overflow
+              assert len(data)==data_at
+              data += payload
+              key = f'{bits}-{"white" if photo==0 else "black"}-{CODECS[tag]}-{"le" if order=="<" else "be"}-{w}x{h}'
+              expected = [round(255 * (v if photo else maximum-v) / maximum) for v in values]
+              return key,bytes(data),values,expected
+
+          if __name__ == '__main__':
+              folder = Path(sys.argv[1])
+              folder.mkdir(exist_ok=True)
+              lines = []
+              digest = hashlib.sha256()
+              for args in product([8,12,16],[0,1],['<','>'],CODECS,[5,6]):
+                  key,data,values,expected=generate(*args)
+                  (folder/(key+'.tif')).write_bytes(data)
+                  lines.append(key+' '+' '.join(map(str,expected)))
+                  digest.update(data)
+              (folder/'cases.txt').write_text('\n'.join(lines)+'\n')
+              print('GRAYSCALE MATRIX',len(lines),'files, SHA256',digest.hexdigest())
+          PYTHON
+          cat > Polarity.swift <<'SWIFT'
+          import Foundation
+          import CoreGraphics
+          import ImageIO
+
+          func read(_ image: CGImage?, width: Int, height: Int) -> [Int]? {
+              guard let image = image, image.width == width && image.height == height,
+                    let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width*4,
+                                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                    let pointer = context.data else { return nil }
+              context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+              let bytes = [UInt8](Data(bytes: pointer, count: width*height*4))
+              return bytes.map(Int.init)
+          }
+
+          func status(_ actual: [Int]?, _ target: [Int]) -> String {
+              guard let actual = actual, actual.count == target.count * 4 else { return "missing" }
+              var difference = 0, inverse = 0
+              for i in target.indices {
+                  if actual[i*4+3] != 255 { return "alpha" }
+                  for j in 0..<3 {
+                      difference = max(difference, abs(actual[4*i+j]-target[i]))
+                      inverse = max(inverse, abs(actual[4*i+j]-(255-target[i])))
+                  }
+              }
+              if difference <= 1 { return "correct" }
+              if inverse <= 1 { return "inverted" }
+              return "other"
+          }
+
+          let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+          let lines = try String(contentsOf: folder.appendingPathComponent("cases.txt"), encoding: .utf8).split(separator: "\n")
+          var report: [String: [String:Int]] = [:]
+          var rawOK = 0
+          for line in lines {
+              let parts = line.split(separator: " ")
+              let key = String(parts[0])
+              let fields = key.split(separator: "-")
+              let shape = fields[4].split(separator: "x").map { Int($0)! }
+              let expected = parts.dropFirst().map { Int($0)! }
+              let data = try Data(contentsOf: folder.appendingPathComponent(key+".tif"))
+              let source = CGImageSourceCreateWithData(data as CFData, nil)
+              let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+              let image = source.flatMap { CGImageSourceCreateImageAtIndex($0, 0, options) }
+              let thumbOptions: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                                    kCGImageSourceThumbnailMaxPixelSize: shape.max()!, kCGImageSourceShouldCache: true]
+              let thumb = source.flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, thumbOptions as CFDictionary) }
+              let rgba = read(image, width: shape[0], height: shape[1])
+              let full = status(rgba, expected)
+              let small = status(read(thumb, width: shape[0], height: shape[1]), expected)
+              let group = fields.prefix(3).joined(separator: "-")
+              report[group, default: [:]]["full="+full+",thumb="+small, default: 0] += 1
+              if fields[2] == "raw" && full == "correct" { rawOK += 1 }
+              if fields[3] == "le" && shape[0] == 5 {
+                  let gray = rgba.map { pix in expected.indices.map { pix[4*$0] } } ?? []
+                  print("EXAMPLE", key, "expected", expected, "ImageIO", gray, "bpc", image?.bitsPerComponent ?? 0, "full", full, "thumb", small)
+              }
+          }
+          for group in report.keys.sorted() { print("IMAGEIO",group,report[group]!) }
+          print("RESULT",lines.count,"cases, raw correct",rawOK,"of 24. Correct and inverted require max channel error at most one.")
+          if lines.count != 120 || rawOK == 0 { exit(1) }
+          SWIFT
+          cat > Verify.java <<'JAVA'
+          import javax.imageio.ImageIO;
+          import java.awt.image.BufferedImage;
+          import java.awt.image.Raster;
+          import java.nio.file.*;
+          import java.util.*;
+
+          class Verify {
+              public static void main(String[] args) throws Exception {
+                  Path dir = Paths.get(args[0]);
+                  Map<String, Integer> counts = new TreeMap<>();
+                  int count = 0, good = 0;
+                  System.out.println("Java TIFF reader: " + ImageIO.getImageReadersByFormatName("TIFF").next().getClass().getName());
+                  for (String line : Files.readAllLines(dir.resolve("cases.txt"))) {
+                      String[] fields = line.split(" ");
+                      String id = fields[0];
+                      String[] labels = id.split("-");
+                      String status = "missing";
+                      try {
+                          BufferedImage image = ImageIO.read(dir.resolve(id + ".tif").toFile());
+                          if (image != null) {
+                              Raster raster = image.getRaster();
+                              int w = image.getWidth(), h = image.getHeight();
+                              if (!(w + "x" + h).equals(labels[4]) || w*h+1 != fields.length) throw new Exception("size");
+                              int maximum = (1 << raster.getSampleModel().getSampleSize(0))-1;
+                              int error = 0, inverse = 0;
+                              for (int i=0; i<w*h; i++) {
+                                  int actual = Math.round(raster.getSample(i%w, i/w, 0)*255.0f/maximum);
+                                  int expected = Integer.parseInt(fields[i+1]);
+                                  error = Math.max(error, Math.abs(actual-expected));
+                                  inverse = Math.max(inverse, Math.abs(actual-(255-expected)));
+                              }
+                              status = error <= 1 ? "correct" : inverse <= 1 ? "inverted" : "other";
+                              if (status.equals("correct")) good++;
+                          }
+                      } catch (Exception e) {
+                          status = "error-" + e.getClass().getSimpleName();
+                      }
+                      counts.merge(labels[0]+"-"+labels[1]+"-"+labels[2]+" "+status,1,Integer::sum);
+                      count++;
+                  }
+                  counts.forEach((k,v) -> System.out.println("JDK " + k+" "+v));
+                  System.out.println("JDK RESULT " + good + " of " + count + " match normalized grayscale raster values.");
+              }
+          }
+          JAVA
+          python3 -B samples.py files
+          swiftc Polarity.swift -o polarity
+          ./polarity files
+          if java -version; then
+            java -Djava.awt.headless=true Verify.java files
+          else
+            echo 'No JDK available for the independent reader.'
+          fi
