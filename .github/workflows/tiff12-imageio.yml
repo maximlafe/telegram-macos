@@ -1,0 +1,308 @@
+name: Compare 384 packed 12-bit TIFF files against ImageIO and their source pixels
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/tiff12-imageio.yml]
+permissions:
+  contents: read
+jobs:
+  imageio:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: macos-26-intel
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f75038cb3a3084258da15736a82a7c8c5ee3e45f
+          persist-credentials: false
+          sparse-checkout: |
+            packages/ImageDecodeXPC/Sources/ImageDecodeTIFF
+            packages/ImageDecodeXPC/Sources/ImageDecodeValidation
+            packages/BoundedInflate/Sources/BoundedInflate
+      - name: Compile the existing reader and compare it with ImageIO
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          git rev-parse HEAD
+          for editor in /Applications/Xcode_27*.app; do
+            if [[ -d "$editor" && "$editor" != *beta* && "$editor" != *Release_Candidate* ]]; then
+              export DEVELOPER_DIR="$editor/Contents/Developer"
+            fi
+          done
+          xcodebuild -version
+          cd "$RUNNER_TEMP"
+          mkdir -p reference
+          cd reference
+          cat > matrix.py <<'PYTHON'
+          from ctypes import CDLL, c_char_p, c_void_p, c_uint32, c_ssize_t, create_string_buffer
+          from hashlib import sha256
+          from itertools import product
+          from pathlib import Path
+          from struct import pack
+          import sys
+          import zlib
+
+          folder = Path(sys.argv[1])
+          folder.mkdir(exist_ok=True, parents=True)
+          lib = None
+          if '--libtiff' in sys.argv:
+              lib = CDLL("libtiff.so.6")
+              lib.TIFFOpen.argtypes = [c_char_p, c_char_p]
+              lib.TIFFOpen.restype = c_void_p
+              lib.TIFFClose.argtypes = [c_void_p]
+              for read in (lib.TIFFReadEncodedStrip, lib.TIFFReadEncodedTile):
+                  read.argtypes = [c_void_p, c_uint32, c_void_p, c_ssize_t]
+                  read.restype = c_ssize_t
+
+          reverse = bytes(int(f"{n:08b}"[::-1], 2) for n in range(256))
+          encodings = {'raw': 1, 'packbits': 32773, 'deflate': 8}
+          geometries = [(5, 2, 2, 1), (6, 4, 1, 1), (13, 11, 4, 3), (16, 16, 5, 6),
+                        (17, 19, 7, 8), (34, 21, 3, 1), (21, 18, 0, 6), (32, 32, 0, 1)]
+
+          def encode(row):
+              stream = ''.join(f"{n:012b}" for n in row)
+              stream += '0' * (-len(stream) % 8)
+              return int(stream, 2).to_bytes(len(stream) // 8, 'big')
+
+          def packbits(data):
+              return b''.join(bytes([len(data[i:i+128])-1]) + data[i:i+128] for i in range(0, len(data), 128))
+
+          def sample(x, y, k):
+              if y == 0 and x < 5:
+                  return (0, 1, 2048, 4094, 4095)[(x+k*2) % 5]
+              return (x*421 + y*997 + k*1847 + x*y*37 + x*k*131 + y*k*233) % 4096
+
+          def shrink(rgb, w, h, tw, th):
+              out = bytearray()
+              for y in range(th):
+                  for x in range(tw):
+                      indexes = [j*w+i for j in range(y*h//th, (y+1)*h//th) for i in range(x*w//tw, (x+1)*w//tw)]
+                      out.extend(sum(rgb[4*i+k] for i in indexes)//len(indexes) for k in range(4))
+              return bytes(out)
+
+          def turn(pixels, w, h, orientation):
+              grid = [[pixels[4*(y*w+x):4*(y*w+x+1)] for x in range(w)] for y in range(h)]
+              for _ in range({1:0, 6:1, 3:2, 8:3}[orientation]):
+                  grid = list(zip(*grid[::-1]))
+              return b''.join(b''.join(row) for row in grid)
+
+          def write(model, order, fill, codec, geometry):
+              w, h, strips, orientation = geometry
+              samples = 3 if model in ('rgb', 'planes') else 1
+              planes = 3 if model == 'planes' else 1
+              photometric = {'white':0,'black':1,'rgb':2,'planes':2}[model]
+              cellw, cellh = (w,strips) if strips else (16,16)
+              raw_cells, cells = [], []
+              for plane in range(planes):
+                  channels = range(samples) if planes == 1 else [plane]
+                  for y in range(0,h,cellh):
+                      for x in range(0,w,cellw):
+                          rows = [encode([sample(i,j,k) if i<w and j<h else 0 for i in range(x,x+cellw) for k in channels])
+                                  for j in range(y, min(y+cellh,h) if strips else y+cellh)]
+                          raw = b''.join(rows)
+                          raw_cells.append(raw)
+                          payload = zlib.compress(raw) if codec == 'deflate' else b''.join(map(packbits,rows)) if codec == 'packbits' else raw
+                          cells.append(payload.translate(reverse) if fill==2 else payload)
+              pixelData, offsets = b'', []
+              for payload in cells:
+                  offsets.append(8+len(pixelData))
+                  pixelData += payload + b'\x00'*(len(payload)%2)
+              tags = {256:(4,[w]),257:(4,[h]),258:(3,[12]*samples),259:(3,[encodings[codec]]),
+                      262:(3,[photometric]),266:(3,[fill]),274:(3,[orientation]),277:(3,[samples]),284:(3,[2 if planes>1 else 1])}
+              sizes = [len(c) for c in cells]
+              if strips:
+                  tags.update({273:(4,offsets),278:(4,[strips]),279:(4,sizes)})
+              else:
+                  tags.update({322:(4,[16]),323:(4,[16]),324:(4,offsets),325:(4,sizes)})
+              offset = 8+len(pixelData)
+              table, extra = pack(order+'H',len(tags)), b''
+              for tag,(kind,values) in sorted(tags.items()):
+                  blob = pack(order+('H' if kind==3 else 'I')*len(values),*values)
+                  if len(blob)>4:
+                      field = pack(order+'I',offset+6+len(tags)*12+len(extra))
+                      extra += blob
+                  else:
+                      field = blob.ljust(4,b'\0')
+                  table += pack(order+'HHI',tag,kind,len(values))+field
+              byteOrder = 'le' if order=='<' else 'be'
+              base = f'{model}-{byteOrder}-f{fill}-{codec}-{w}x{h}-s{strips}-o{orientation}'
+              raw = (b'II' if order=='<' else b'MM') + pack(order+'HI',42,offset) + pixelData + table + bytes(4) + extra
+              path = folder / (base + '.tif')
+              path.write_bytes(raw)
+              if lib:
+                  t = lib.TIFFOpen(bytes(path),b'r')
+                  assert t, base
+                  read = lib.TIFFReadEncodedStrip if strips else lib.TIFFReadEncodedTile
+                  try:
+                      for n,cell in enumerate(raw_cells):
+                          buf = create_string_buffer(len(cell))
+                          assert read(t,n,buf,len(cell)) == len(cell), (base,n)
+                          assert buf.raw == cell, (base,n)
+                  finally:
+                      lib.TIFFClose(t)
+              reference = bytearray()
+              for y in range(h):
+                  for x in range(w):
+                      for k in range(3):
+                          value = sample(x,y,k if samples == 3 else 0)
+                          if photometric == 0:
+                              value = 4095-value
+                          reference.append(round(255*value/4095))
+                      reference.append(255)
+              maxSide = min(9,max(w,h)*2//3)
+              tw, th = max(1,w*maxSide//max(w,h)),max(1,h*maxSide//max(w,h))
+              small = turn(shrink(reference,w,h,tw,th),tw,th,orientation)
+              (folder/(base+'.rgba')).write_bytes(reference)
+              (folder/(base+'.small')).write_bytes(small)
+              return f'{base} {w} {h} {orientation} {maxSide} {tw} {th}',len(cells),raw
+
+          lines, total, digest = [], 0, sha256()
+          for args in product(('black','white','rgb','planes'),('<','>'),(1,2),encodings,geometries):
+              line, count, data = write(*args)
+              lines.append(line)
+              total += count
+              digest.update(data)
+          (folder/'inputs.txt').write_text('\n'.join(lines)+'\n')
+          print(f'MATRIX {len(lines)} files, {total} strips and tiles, input SHA256 {digest.hexdigest()}')
+          if lib: print(f'LIBTIFF {total} decoded strips and tiles matched byte-for-byte')
+          PYTHON
+          cat > Measure.swift <<'SWIFT'
+          import Foundation
+          import ImageDecodeTIFF
+          #if os(macOS)
+          import CoreGraphics
+          import ImageIO
+
+          func render(_ image: CGImage?) -> [UInt8]? {
+              guard let image = image,
+                    let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4,
+                                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                    let pointer = context.data else { return nil }
+              context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(image.width), height: CGFloat(image.height)))
+              return [UInt8](Data(bytes: pointer, count: image.width * image.height * 4))
+          }
+
+          struct Stats {
+              var count = 0, maximum = 0, sum = 0, samples = 0
+              var exact = 0, close = 0, missing = 0, wrongSize = 0
+              var mismatches: [String] = []
+
+              mutating func record(_ image: CGImage?, width: Int, height: Int, reference: [UInt8], name: String) {
+                  guard let image = image, let bytes = render(image) else { missing += 1; return }
+                  guard image.width == width && image.height == height && bytes.count == reference.count else {
+                      wrongSize += 1
+                      if mismatches.count < 3 { mismatches.append("\(name): \(image.width)x\(image.height), expected \(width)x\(height)") }
+                      return
+                  }
+                  count += 1
+                  var maxDiff = 0
+                  for n in bytes.indices {
+                      let error = abs(Int(reference[n]) - Int(bytes[n]))
+                      maxDiff = max(maxDiff, error)
+                      if n % 4 != 3 { sum += error; samples += 1 }
+                  }
+                  maximum = max(maximum, maxDiff)
+                  if maxDiff == 0 { exact += 1 }
+                  if maxDiff <= 1 { close += 1 }
+                  if maxDiff > 1 && mismatches.count < 3 { mismatches.append("\(name): max \(maxDiff)") }
+              }
+
+              var report: String {
+                  "count=\(count) exact=\(exact) within1=\(close) max=\(maximum) meanRGB=\(Double(sum) / Double(max(1, samples))) noRaster=\(missing) wrongSize=\(wrongSize)"
+              }
+          }
+
+          var fullStats = Stats(), thumbnailStats = Stats()
+          var groups: [String: Stats] = [:]
+          var basic = Stats()
+          #endif
+
+          let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+          let expectRefusal = CommandLine.arguments.contains("--expect-refusal")
+          let entries = try String(contentsOf: folder.appendingPathComponent("inputs.txt"), encoding: .utf8).split(separator: "\n")
+          var accepted = 0, failures = 0, pixels = 0, smallPixels = 0
+          func failure(_ name: String, _ detail: String) {
+              failures += 1
+              if failures <= 12 { print("FAIL", name, detail) }
+          }
+          func rgba(_ bgra: [UInt8]) -> [UInt8] {
+              var result = bgra
+              for i in stride(from: 0, to: result.count, by: 4) { result.swapAt(i, i + 2) }
+              return result
+          }
+          for line in entries {
+              let parts = line.split(separator: " ")
+              let name = String(parts[0]), w = Int(parts[1])!, h = Int(parts[2])!, orientation = Int(parts[3])!
+              let maxSide = Int(parts[4])!, tw = Int(parts[5])!, th = Int(parts[6])!
+              let data = try Data(contentsOf: folder.appendingPathComponent(name + ".tif"))
+              guard let picture = TIFFPicture([UInt8](data), page: 0) else {
+                  if !expectRefusal { failure(name, "rejected") }
+                  continue
+              }
+              accepted += 1
+              if expectRefusal { failure(name, "unexpectedly accepted"); continue }
+              guard picture.width == w, picture.height == h, picture.orientation == orientation, picture.pageCount == 1 else {
+                  failure(name, "metadata mismatch")
+                  continue
+              }
+              func read(_ width: Int, _ height: Int, _ turn: Bool) -> [UInt8]? {
+                  picture.premultipliedBGRA(width: width, height: height, isTurned: turn, isCancelled: { false }, jpeg: { _, _, _ in nil }).map(rgba)
+              }
+              guard let full = read(w, h, false), let small = read(tw, th, true) else {
+                  failure(name,"no pixels")
+                  continue
+              }
+              let expectedFull = try Data(contentsOf: folder.appendingPathComponent(name + ".rgba"))
+              let expectedSmall = try Data(contentsOf: folder.appendingPathComponent(name + ".small"))
+              if Data(full) != expectedFull { failure(name, "full pixel mismatch") }
+              if Data(small) != expectedSmall { failure(name, "thumbnail pixel mismatch") }
+              pixels += full.count / 4
+              smallPixels += small.count / 4
+              #if os(macOS)
+              let source = CGImageSourceCreateWithData(data as CFData, nil)
+              let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+              let original = source.flatMap { CGImageSourceCreateImageAtIndex($0, 0, options) }
+              let settings: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                               kCGImageSourceCreateThumbnailWithTransform: true,
+                                               kCGImageSourceThumbnailMaxPixelSize: maxSide, kCGImageSourceShouldCache: true]
+              let thumb = source.flatMap { CGImageSourceCreateThumbnailAtIndex($0, 0, settings as CFDictionary) }
+              fullStats.record(original, width: w, height: h, reference: full, name: name)
+              let labels = name.split(separator: "-")
+              let category = [labels[0], labels[2], labels[3]].joined(separator: "-")
+              groups[category, default: Stats()].record(original, width: w, height: h, reference: full, name: name)
+              if w == 5 && labels[2] == "f1" && labels[3] == "raw" && (labels[0] == "black" || labels[0] == "rgb") {
+                  basic.record(original, width: w, height: h, reference: full, name: name)
+              }
+              thumbnailStats.record(thumb, width: orientation > 4 ? th : tw, height: orientation > 4 ? tw : th, reference: small, name: name)
+              #endif
+          }
+          print("PORTABLE files=\(entries.count) accepted=\(accepted) refused=\(entries.count - accepted) fullPixels=\(pixels) thumbnailPixels=\(smallPixels) failures=\(failures)")
+          #if os(macOS)
+          if !expectRefusal {
+              for key in groups.keys.sorted() { print("IMAGEIO", key, groups[key]!.report) }
+              print("IMAGEIO basic", basic.report)
+              print("IMAGEIO full", fullStats.report, fullStats.mismatches)
+              print("IMAGEIO transformed thumbnails", thumbnailStats.report, thumbnailStats.mismatches)
+              if basic.close != 4 { exit(2) }
+          }
+          #endif
+          if failures != 0 || entries.count != 384 { exit(1) }
+          SWIFT
+          cat > build.sh <<'BUILD'
+          #!/bin/bash
+          set -euo pipefail
+          repo="$1"
+          work="$2"
+          mkdir -p "$work"
+          swiftc --version
+          for component in BoundedInflate ImageDecodeValidation ImageDecodeTIFF; do
+              package=ImageDecodeXPC
+              if [[ "$component" == "BoundedInflate" ]]; then package=BoundedInflate; fi
+              swiftc -O -whole-module-optimization -parse-as-library -I "$work" -module-name "$component" -emit-module -emit-module-path "$work/$component.swiftmodule" -emit-object "$repo/packages/$package/Sources/$component"/*.swift -o "$work/$component.o"
+          done
+          swiftc -O -I "$work" "$work"/*.o "$work/Measure.swift" -o "$work/measure"
+          BUILD
+          python3 -B matrix.py fixtures
+          bash build.sh "$GITHUB_WORKSPACE" "$PWD"
+          ./measure fixtures
