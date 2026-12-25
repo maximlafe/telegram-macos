@@ -1,0 +1,101 @@
+name: Check Loom Arena counters on hosted Macs
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/arena-counters.yml]
+permissions:
+  contents: read
+jobs:
+  counters:
+    if: github.repository == 'maximlafe/telegram-macos'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: fe095f752eeb471941e23c769666250371db29b3
+          persist-credentials: false
+          sparse-checkout: |
+            Sources/LoomBenchSupport
+            Benchmarks/LoomLayoutBench/Sources
+      - name: Measure the counters used by Loom with three private Metal textures
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          swiftc --version
+          xcrun -f metal || true
+          source_dir="$PWD/Sources/LoomBenchSupport"
+          sed -n '/^enum GPUClock {/,$p' Benchmarks/LoomLayoutBench/Sources/RunSummary.swift > "$RUNNER_TEMP/clock.txt"
+          cd "$RUNNER_TEMP"
+          echo 'import Foundation' > GPUClock.swift
+          cat clock.txt >> GPUClock.swift
+          cat > main.swift <<'SWIFT'
+          import Foundation
+          import Metal
+          
+          func measure(_ device: MTLDevice) throws {
+              print("Device", device.name, "unified", device.hasUnifiedMemory)
+              guard let queue = device.makeCommandQueue() else { throw ProbeError.queue }
+              func render(_ textures: [MTLTexture]) throws -> Double {
+                  guard let command = queue.makeCommandBuffer() else { throw ProbeError.buffer }
+                  for (index, texture) in textures.enumerated() {
+                      let pass = MTLRenderPassDescriptor()
+                      pass.colorAttachments[0].texture = texture
+                      pass.colorAttachments[0].loadAction = .clear
+                      pass.colorAttachments[0].storeAction = .store
+                      pass.colorAttachments[0].clearColor = MTLClearColorMake(Double(index) / 10, 0.4, 0.6, 1)
+                      guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { throw ProbeError.encoder }
+                      encoder.endEncoding()
+                  }
+                  command.commit()
+                  command.waitUntilCompleted()
+                  guard command.status == .completed else { throw command.error ?? ProbeError.render }
+                  return 1000 * (command.gpuEndTime - command.gpuStartTime)
+              }
+              func target(_ width: Int) throws -> MTLTexture {
+                  let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: width, mipmapped: false)
+                  desc.storageMode = .private
+                  desc.usage = [.renderTarget, .shaderRead]
+                  guard let result = device.makeTexture(descriptor: desc) else { throw ProbeError.texture }
+                  return result
+              }
+              _ = try render([target(256)])
+              _ = GPUClock.milliseconds()
+              _ = LoomBenchCounters.process()
+              let original = LoomBenchCounters.footprintKB()
+              let gpu = GPUClock.milliseconds()
+              let before = LoomBenchCounters.process()
+              let allocated = device.currentAllocatedSize
+              var textures = [MTLTexture]()
+              for group in 1...3 {
+                  textures.append(try target(2048))
+                  let elapsed = try render(textures)
+                  let footprint = LoomBenchCounters.footprintKB()
+                  print("sample", group, "nominalMiB", group * 16, "deviceDeltaMiB", (Double(device.currentAllocatedSize) - Double(allocated)) / 1048576, "footprintDeltaMiB", (footprint - original) / 1024, "metalMs", elapsed)
+              }
+              Thread.sleep(forTimeInterval: 0.1)
+              let gpuElapsed = GPUClock.milliseconds() - gpu
+              guard let before, let after = LoomBenchCounters.process() else {
+                  print("Loom process counters unavailable")
+                  return
+              }
+              print("Arena gpuMs", gpuElapsed, "instructions", Double(after.instructions) - Double(before.instructions), "energyNanojoules", Double(after.nanojoules) - Double(before.nanojoules))
+              print("Arena footprintMiB", original / 1024, LoomBenchCounters.footprintKB() / 1024)
+              withExtendedLifetime(textures) {}
+          }
+          enum ProbeError: Error { case queue, buffer, encoder, render, texture }
+          if let device = MTLCreateSystemDefaultDevice() {
+              try measure(device)
+          } else {
+              print("No Metal device")
+          }
+          SWIFT
+          swiftc -package-name Loom -O -DLOOM_BENCH "$source_dir/Counters.swift" "$source_dir/DarwinCounters.swift" GPUClock.swift main.swift -o measure
+          for i in 1 2 3; do ./measure; done
