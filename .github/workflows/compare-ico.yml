@@ -17,8 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 2
-          ref: 7edd223938a163ea9bd06165f0cdac13b8ff18ec
+          fetch-depth: 3
+          ref: f92947fda8f879d814fbc02820e6b8e6a62627bc
           persist-credentials: false
       - name: Fetch pinned Loom
         shell: bash
@@ -27,7 +27,7 @@ jobs:
           git config --global url."https://github.com/".insteadOf "git@github.com:"
           git submodule update --init --depth 1 -- packages/Loom
           git submodule status packages/Loom
-      - name: Compare both native manifests with the parent
+      - name: Compare both native manifests with the base
         shell: bash
         run: |
           set -euo pipefail
@@ -36,11 +36,11 @@ jobs:
           for package in ImageDecodeXPC DocumentXPC; do
             folder=packages/$package
             swift package --package-path "$folder" dump-package > after.json
-            git show HEAD^:"$folder/Package.swift" > "$folder/Package.swift"
+            git show 8a1d739d3e40ce19811d5b7f9816a670f7f2b9af:"$folder/Package.swift" > "$folder/Package.swift"
             swift package --package-path "$folder" dump-package > before.json
             git show HEAD:"$folder/Package.swift" > "$folder/Package.swift"
             diff -u before.json after.json
-            echo "Native $package manifest matches the parent"
+            echo "Native $package manifest matches the base"
           done
           git diff --exit-code
       - name: Exercise the shared icon reader against Apple's native decoder
