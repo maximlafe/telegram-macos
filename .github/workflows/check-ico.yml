@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: f92947fda8f879d814fbc02820e6b8e6a62627bc
+          ref: 839461c8a7dd2570875d13e4a8ebf814597b3803
           persist-credentials: false
       - name: Fetch pinned Loom
         shell: bash
