@@ -1,0 +1,165 @@
+name: Verify scratch page accounting and the full renderer suite on Apple silicon
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/arena-pool-arm.yml]
+permissions:
+  contents: read
+jobs:
+  pool:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: fe095f752eeb471941e23c769666250371db29b3
+          persist-credentials: false
+      - name: Install Metal and use the pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          test "$(uname -m)" = arm64
+          xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+          cd Devkit/gpui
+          cargo --version
+          rustc --version
+      - name: Prepare the change and a diagnostic using Metal textures
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/pool.patch" <<'PATCH'
+          diff --git a/Devkit/gpui/src/v2/paint/cache.rs b/Devkit/gpui/src/v2/paint/cache.rs
+          index c875827..0a1ad53 100644
+          --- a/Devkit/gpui/src/v2/paint/cache.rs
+          +++ b/Devkit/gpui/src/v2/paint/cache.rs
+          @@ -682,20 +682,22 @@ impl Cache {
+                   while freed < needed {
+                       let largest = self
+                           .pool
+          -                .keys()
+          -                .copied()
+          -                .filter(|page| is_scratch_page(*page, lengths) && texture_bytes(*page) >= crate::budget::scratch_page_bytes(PAGE / 2))
+          -                .max_by_key(|page| texture_bytes(*page));
+          -            let Some(page) = largest else { return };
+          -            let spares = self.pool.get_mut(&page).map_or(0, |spares| {
+          -                spares.pop();
+          -                spares.len()
+          -            });
+          -            if spares == 0 {
+          +                .iter_mut()
+          +                .filter_map(|(&page, spares)| {
+          +                    let bytes = texture_bytes(page);
+          +                    (!spares.is_empty()
+          +                        && bytes >= crate::budget::scratch_page_bytes(PAGE / 2)
+          +                        && is_scratch_page(page, lengths))
+          +                        .then_some((bytes, page, spares))
+          +                })
+          +                .max_by_key(|(bytes, _, _)| *bytes);
+          +            let Some((bytes, page, spares)) = largest else { return };
+          +            spares.pop();
+          +            if spares.is_empty() {
+                           self.pool.remove(&page);
+                       }
+          -            freed += texture_bytes(page);
+          -            self.pool_bytes = self.pool_bytes.saturating_sub(texture_bytes(page));
+          +            freed += bytes;
+          +            self.pool_bytes = self.pool_bytes.saturating_sub(bytes);
+                   }
+               }
+           
+          @@ -1594,6 +1596,22 @@ mod tests {
+                   assert!(cache.lookup_layer_stable());
+               }
+           
+          +    #[test]
+          +    fn making_way_skips_a_page_already_taken_from_the_pool() {
+          +        let mut cache = Cache::default();
+          +        let full = (PAGE, PAGE);
+          +        let half = (PAGE, PAGE / 2);
+          +        let short = (PAGE, crate::budget::SHORT_PAGE_HEIGHT);
+          +        for size in [full, half, short] {
+          +            cache.return_target(size, None, false);
+          +        }
+          +        assert!(matches!(cache.take_target(full, true), Some(None)));
+          +        cache.make_way((PAGE / 2, PAGE / 2));
+          +        assert!(!cache.pool.contains_key(&half));
+          +        assert_eq!(cache.pool_bytes, texture_bytes(short));
+          +        assert_eq!(cache.target_bytes(), (0, 0));
+          +    }
+          +
+               #[test]
+               fn viewport_sets_scaled_budgets_and_trims_pooled_targets() {
+                   let mut cache = Cache::default();
+          PATCH
+          git apply --check "$RUNNER_TEMP/pool.patch"
+          cat > "$RUNNER_TEMP/real.rs" <<'RS'
+
+          #[cfg(test)]
+          #[test]
+          fn measure_backed_spares() {
+              let mut renderer = MetalRenderer::new_headless(Default::default()).unwrap();
+              let mut cache = Cache::default();
+              let full = (PAGE, PAGE);
+              let half = (PAGE, PAGE / 2);
+              for size in [full, half] {
+                  let target = renderer.new_scene_texture(dimensions(size.0, size.1).unwrap()).unwrap();
+                  cache.give(size, target);
+              }
+              let in_use = cache.take(full).unwrap();
+              let actual = |cache: &Cache| -> usize {
+                  cache.pool.iter().map(|(&size, entries)| {
+                      texture_bytes(size) * entries.iter().filter(|(texture, _)| texture.is_some()).count()
+                  }).sum()
+              };
+              assert_eq!(actual(&cache), 8 * 1024 * 1024);
+              cache.make_way((PAGE / 2, PAGE / 2));
+              println!("backed_spares={} reported_spares={}", actual(&cache), cache.target_bytes().1);
+              drop(in_use);
+          }
+          RS
+      - name: Check that the added test catches the bug on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=Devkit/gpui/src/v2/paint/cache.rs
+          git apply "$RUNNER_TEMP/pool.patch"
+          git show "HEAD:$file" > "$RUNNER_TEMP/base.rs"
+          python3 - "$file" "$RUNNER_TEMP/base.rs" <<'PY'
+          import sys, pathlib
+          dest, src = map(pathlib.Path, sys.argv[1:])
+          key = "    #[test]\n    fn making_way_skips"
+          anchor = "    #[test]\n    fn viewport_sets_scaled_budgets"
+          source = dest.read_text()
+          dest.write_text(src.read_text().split(anchor)[0]+source[source.index(key):])
+          PY
+          cat "$RUNNER_TEMP/real.rs" >> "$file"
+          cd Devkit/gpui
+          cargo test --release --locked --lib measure_backed_spares -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/before.log"
+          grep 'backed_spares=8388608 reported_spares=0' "$RUNNER_TEMP/before.log"
+          if cargo test --release --locked --lib making_way_skips_a_page -- --nocapture 2>&1 | tee "$RUNNER_TEMP/old.log"; then exit 1; fi
+          grep -F 'assertion failed: !cache.pool.contains_key(&half)' "$RUNNER_TEMP/old.log"
+      - name: Compare live texture bytes and run the fixed renderer tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=Devkit/gpui/src/v2/paint/cache.rs
+          cp "$RUNNER_TEMP/base.rs" "$file"
+          git apply "$RUNNER_TEMP/pool.patch"
+          git diff --check
+          git diff | scripts/unsafe-diff.sh -
+          echo "c9e7159ed67abfbb4a8d92d54c7dcb4d6e0cac2e7658436c99b2f19c483466aa  $file" | shasum -a 256 -c -
+          cp "$file" "$RUNNER_TEMP/final.rs"
+          cat "$RUNNER_TEMP/real.rs" >> "$file"
+          (cd Devkit/gpui && cargo test --release --locked --lib measure_backed_spares -- --nocapture --test-threads=1) 2>&1 | tee "$RUNNER_TEMP/after.log"
+          grep 'backed_spares=0 reported_spares=0' "$RUNNER_TEMP/after.log"
+          cp "$RUNNER_TEMP/final.rs" "$file"
+          cd Devkit/gpui
+          cargo test --release --locked --lib 'v2::paint::cache::tests::' -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/cache.log"
+          grep 'making_way_skips_a_page_already_taken_from_the_pool ... ok' "$RUNNER_TEMP/cache.log"
+          cargo test --release --locked --lib -- --test-threads=1
