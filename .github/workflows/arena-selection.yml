@@ -28,6 +28,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD^)" = "$BASE"
+          grep -F 'bash Devkit/gpui/build.sh &&' tools/arena/README.md
+          grep -F 'flags="-D DEBUG"' Devkit/gpui/build.sh
+          grep -F 'cargo build --release' Devkit/gpui/build.sh
           test "$(git rev-parse HEAD)" = "$FIX"
           test "$(git diff --name-only "$BASE" "$FIX")" = Devkit/gpui/src/v2/paint/cache.rs
           sw_vers
@@ -37,13 +40,13 @@ jobs:
           "${build[@]}" > "$RUNNER_TEMP/bench-build.log" 2>&1 || { tail -100 "$RUNNER_TEMP/bench-build.log"; exit 1; }
           tail -4 "$RUNNER_TEMP/bench-build.log"
           echo "BENCH=$("${build[@]}" --show-bin-path)/LoomLayoutBench" >> "$GITHUB_ENV"
-      - name: Build one Release renderer per revision
+      - name: Build both optimized renderers with the window bridge enabled
         shell: bash
         run: |
           set -euo pipefail
           for rev in "$BASE" "$FIX"; do
             git switch --detach "$rev"
-            bash Devkit/gpui/build.sh release
+            bash Devkit/gpui/build.sh
             mkdir -p "$RUNNER_TEMP/$rev"
             ditto Devkit/gpui/target/LoomGPUI.bundle "$RUNNER_TEMP/$rev/LoomGPUI.bundle"
             codesign --verify "$RUNNER_TEMP/$rev/LoomGPUI.bundle"
