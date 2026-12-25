@@ -1,0 +1,97 @@
+name: Verify which TIFF samples ImageIO can draw
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/imageio-tiff-depth.yml]
+permissions: {}
+jobs:
+  imageio:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: macos-26-intel
+    timeout-minutes: 5
+    steps:
+      - name: Draw twelve synthetic TIFF files and request thumbnails
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          cd "$RUNNER_TEMP"
+          mkdir -p synthetic-tiff
+          cd synthetic-tiff
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          from struct import pack
+          out = Path.cwd()
+
+          def write(kind, bits, order):
+              width, height = 5, 2
+              colors = 1 << bits
+              values = [0, colors // 4, colors // 2, colors * 3 // 4, colors - 1]
+              samples = 3 if kind == 'rgb' else 1
+              def encoded(row):
+                  if samples == 3:
+                      row = [v for i in row for v in [i, colors - 1 - i, i // 2]]
+                  if bits == 16:
+                      return pack(order + 'H'*len(row), *row)
+                  stream = ''.join(format(i, f'0{bits}b') for i in row)
+                  stream += '0' * (-len(stream) % 8)
+                  return int(stream, 2).to_bytes(len(stream) // 8, 'big')
+              rows = [encoded(values), encoded(values[::-1])]
+              raw = b''.join(rows)
+              tags = {256: (4,[width]), 257:(4,[height]), 258:(3,[bits]*samples), 259:(3,[1]), 262:(3,[{'rgb':2,'gray':1,'palette':3}[kind]]), 273:(4,[8]), 277:(3,[samples]), 278:(4,[height]), 279:(4,[len(raw)]), 284:(3,[1])}
+              if kind == 'palette':
+                  stripe = [round(i * 65535 / (colors-1)) for i in range(colors)]
+                  tags[320] = 3, stripe + stripe[::-1] + [0]*colors
+              offset = 8 + len(raw)
+              table = pack(order+'H', len(tags))
+              extra = b''
+              for tag, (t, vals) in sorted(tags.items()):
+                  blob = pack(order + ('H' if t == 3 else 'I')*len(vals), *vals)
+                  if len(blob)>4:
+                      field = pack(order+'I',offset+6+12*len(tags)+len(extra))
+                      extra += blob
+                  else:
+                      field = blob.ljust(4,b'\0')
+                  table += pack(order+'HHI',tag,t,len(vals)) + field
+              ident = 'le' if order == '<' else 'be'
+              target = out / f'{kind}-{bits}-{ident}.tiff'
+              target.write_bytes((b'II' if order=='<' else b'MM') + pack(order+'HI',42,offset) + raw + table + b'\0'*4 + extra)
+          if __name__ == '__main__':
+              for order in ('<','>'):
+                  for kind,bits in [('gray',8),('gray',12),('rgb',8),('rgb',12),('palette',8),('palette',16)]:
+                      write(kind,bits,order)
+          PYTHON
+          shasum -a 256 *.tiff
+          cat > reference.swift <<'SWIFT'
+          import Foundation
+          import CoreGraphics
+          import ImageIO
+
+          func read(_ path: String) throws {
+              let source = try Data(contentsOf: URL(fileURLWithPath: path))
+              guard let image = CGImageSourceCreateWithData(source as CFData, nil), CGImageSourceGetCount(image) > 0 else {
+                  print("CHECK", path, "no source")
+                  return
+              }
+              let type = CGImageSourceGetType(image) as String? ?? "unknown"
+              let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [String: Any]
+              let width = properties?[kCGImagePropertyPixelWidth as String] as? Int ?? 0
+              let height = properties?[kCGImagePropertyPixelHeight as String] as? Int ?? 0
+              let thumbOptions: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 3, kCGImageSourceShouldCache: true]
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(image, 0, thumbOptions as CFDictionary)
+              let size = thumbnail.map { "\($0.width)x\($0.height)" } ?? "none"
+              guard let full = CGImageSourceCreateImageAtIndex(image, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
+                    full.width == 5, full.height == 2,
+                    let context = CGContext(data: nil, width: 5, height: 2, bitsPerComponent: 8, bytesPerRow: 20, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                    let buffer = context.data else {
+                  print("CHECK", path, type, width, height, "thumb", size, "no full pixels")
+                  return
+              }
+              context.draw(full, in: CGRect(x: 0, y: 0, width: 5, height: 2))
+              let pixels = [UInt8](Data(bytes: buffer, count: 40))
+              print("CHECK", path, type, width, height, "thumb", size, "RGBA", pixels)
+          }
+
+          for path in CommandLine.arguments.dropFirst() { try read(path) }
+          SWIFT
+          xcrun swift reference.swift *.tiff
