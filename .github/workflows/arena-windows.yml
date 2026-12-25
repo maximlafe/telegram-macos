@@ -1,0 +1,47 @@
+name: Check preview CPU timing and documentation examples on Windows
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/arena-windows.yml]
+permissions:
+  contents: read
+jobs:
+  docs:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: maximlafe/Loom
+          ref: 0d00551ad0b6dbe25446ee8b6de37483eb0ebc6a
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Run the unmodified documentation and preview tests on the Git sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version
+          git ls-files --eol -- docs Sources/LoomCompiler/Docs | sed -n '1,10p'
+          git config --local core.autocrlf false
+          git -c core.autocrlf=false archive --format=tar HEAD -- docs Sources/LoomCompiler/Docs | tar -xf -
+          git ls-files --eol -- docs Sources/LoomCompiler/Docs | sed -n '1,10p'
+          git diff --exit-code -- docs Sources/LoomCompiler/Docs
+          python -c "from pathlib import Path; docs=[p.read_bytes() for d in ['Sources/LoomCompiler/Docs','docs'] for p in Path(d).rglob('*.md')]; assert docs and all(b'\\r\\n' not in b for b in docs); print(len(docs), 'Markdown files with LF checked')"
+          export MSYS2_ARG_CONV_EXCL=/STACK:
+          swift test -Xlinker /STACK:8388608 --filter DocsExampleTests 2>&1 | tee docs.log
+          grep -E "testEveryLoomExampleOfTheDocumentationCompiles.*passed" docs.log
+      - name: Check three independent observations of the CPU threshold
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          for n in 1 2 3; do
+            echo "Preview check $n"
+            MSYS2_ARG_CONV_EXCL=/STACK: swift test --skip-build -Xlinker /STACK:8388608 --filter 'PreviewCheckTests.testABudgetOverItsLimitNamesTheReason' 2>&1 | tee "preview-$n.log" || status=1
+            grep -E 'Test Case .*testABudgetOverItsLimitNamesTheReason.*(passed|failed)' "preview-$n.log"
+          done
+          exit "$status"
