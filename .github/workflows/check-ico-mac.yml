@@ -1,0 +1,50 @@
+name: Check ICO frame order in Apple ImageIO
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/check-ico-mac.yml]
+permissions:
+  contents: read
+jobs:
+  imageio:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - name: Read local single and multiple image icons
+        run: |
+          set -eu
+          sw_vers
+          swift --version
+          cat > main.swift <<'SWIFT'
+          import Foundation
+          #if canImport(ImageIO)
+          import ImageIO
+          #endif
+          func word(_ n: Int, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(truncatingIfNeeded: n >> ($0*8)) } }
+          func icon(_ sizes: [Int]) -> Data {
+              var offsets = [UInt8](), frames = [UInt8]()
+              for size in sizes {
+                  let pixels = Array(repeating: [UInt8](arrayLiteral: 4,12,190,255), count: size * size).flatMap { $0 }
+                  let mask = [UInt8](repeating: 0, count: ((size + 31)/32 * 4) * size)
+                  let fields = [40,size,2 * size,0x00200001,0,pixels.count,0,0,0,0]
+                  let bytes = fields.flatMap { word($0,4) } + pixels + mask
+                  offsets += [UInt8(truncatingIfNeeded: size),UInt8(truncatingIfNeeded: size),0,0,1,0,32,0] + word(bytes.count,4) + word(6 + sizes.count * 16 + frames.count,4)
+                  frames += bytes
+              }
+              return Data([0,0,1,0] + word(sizes.count,2) + offsets + frames)
+          }
+          for sizes in [[16],[16,32,64],[64,32,16],[256,128]] {
+              let data = icon(sizes)
+              let name = "fixture-" + sizes.map(String.init).joined(separator:"-") + ".ico"
+              try data.write(to: URL(fileURLWithPath:name))
+              #if canImport(ImageIO)
+              guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { fatalError("ImageIO refused ICO") }
+              print(name, CGImageSourceGetType(source)!, CGImageSourceGetCount(source), (0..<CGImageSourceGetCount(source)).map { CGImageSourceCreateImageAtIndex(source, $0, nil)?.width ?? -1 })
+              #else
+              print(name,data.count,"ImageDecodeFileHeader rejects",ImageDecodeFileHeader(data) == nil)
+              #endif
+          }
+
+          SWIFT
+          swift main.swift
