@@ -1,0 +1,497 @@
+name: Check ImageIO and run the complete portable picture suite on Mac
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/mac-cmyk-suite.yml]
+permissions:
+  contents: read
+jobs:
+  imageio:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: bbdd1fbaaef38edc08d3ef2633914060402d1217
+          persist-credentials: false
+      - name: Check both readers and compare their output with ImageIO
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          ls /Applications | grep Xcode
+          for editor in /Applications/Xcode_27*.app; do
+            if [[ -d "$editor" && "$editor" != *beta* && "$editor" != *Release_Candidate* ]]; then
+              export DEVELOPER_DIR="$editor/Contents/Developer"
+            fi
+          done
+          xcodebuild -version
+          swift --version
+          cat > "$RUNNER_TEMP/Compare.swift" <<'SWIFT'
+          import Foundation
+          import ImageDecodeTIFF
+          #if os(macOS)
+          import CoreGraphics
+          import ImageIO
+          #endif
+
+          let levels = (0...8).map { UInt8(($0 * 255 + 4) / 8) }
+          let side = levels.count * levels.count
+          let count = side * side
+          let inks: [[UInt8]] = (0..<count).map { index in
+              var remainder = index
+              var sample: [UInt8] = []
+              for _ in 0..<4 {
+                  sample.insert(levels[remainder % levels.count], at: 0)
+                  remainder /= levels.count
+              }
+              return sample
+          }
+
+          func number(_ value: Int, _ size: Int) -> [UInt8] {
+              (0..<size).reversed().map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
+          }
+
+          func makeTIFF(_ profile: [UInt8]) -> [UInt8] {
+              let tags = profile.isEmpty ? 11 : 12
+              let depths = 8 + 2 + tags * 12 + 4
+              let icc = depths + 8
+              let strip = (icc + profile.count + 3) & ~3
+              var file: [UInt8] = [77, 77, 0, 42, 0, 0, 0, 8]
+              file += number(tags, 2)
+              func entry(_ tag: Int, _ type: Int, _ length: Int, _ value: Int) {
+                  file += number(tag, 2) + number(type, 2) + number(length, 4)
+                  file += type == 3 && length == 1 ? number(value, 2) + [0, 0] : number(value, 4)
+              }
+              entry(256, 4, 1, side)
+              entry(257, 4, 1, side)
+              entry(258, 3, 4, depths)
+              entry(259, 3, 1, 1)
+              entry(262, 3, 1, 5)
+              entry(273, 4, 1, strip)
+              entry(277, 3, 1, 4)
+              entry(278, 4, 1, side)
+              entry(279, 4, 1, count * 4)
+              entry(284, 3, 1, 1)
+              entry(332, 3, 1, 1)
+              if !profile.isEmpty { entry(34675, 7, profile.count, icc) }
+              file += number(0, 4)
+              precondition(file.count == depths)
+              file += [0, 8, 0, 8, 0, 8, 0, 8]
+              file += profile
+              while file.count < strip { file.append(0) }
+              file += inks.flatMap { $0 }
+              return file
+          }
+
+          func makePSD(_ profile: [UInt8]) -> [UInt8] {
+              var file: [UInt8] = [56, 66, 80, 83, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4]
+              file += number(side, 4) + number(side, 4) + [0, 8, 0, 4]
+              file += number(0, 4)
+              var resources: [UInt8] = []
+              if !profile.isEmpty {
+                  resources += Array("8BIM".utf8) + number(1039, 2) + [0, 0]
+                  resources += number(profile.count, 4)
+                  resources += profile
+                  if resources.count % 2 == 1 { resources.append(0) }
+              }
+              file += number(resources.count, 4)
+              file += resources
+              file += number(0, 4) + number(0, 2)
+              for plane in 0..<4 { file += inks.map { 255 - $0[plane] } }
+              return file
+          }
+
+          enum Format: String, CaseIterable {
+              case tiff = "TIFF"
+              case psd = "PSD"
+
+              func fixture(_ profile: [UInt8]) -> [UInt8] {
+                  switch self {
+                  case .tiff: return makeTIFF(profile)
+                  case .psd: return makePSD(profile)
+                  }
+              }
+
+              func pixels(_ bytes: [UInt8]) -> [UInt8]? {
+                  switch self {
+                  case .tiff:
+                      return TIFFPicture(bytes, page: 0)?.premultipliedBGRA(width: side, height: side, isTurned: false,
+                                                                           isCancelled: { false }, jpeg: { _, _, _ in nil })
+                  case .psd:
+                      return PhotoshopPicture(bytes)?.premultipliedBGRA(width: side, height: side, isTurned: false,
+                                                                        isCancelled: { false })
+                  }
+              }
+          }
+
+          func oldMix() -> [UInt8] {
+              var result: [UInt8] = []
+              for ink in inks {
+                  let light = 255 - Int(ink[3])
+                  for i in [2, 1, 0] {
+                      result.append(UInt8(((255 - Int(ink[i])) * light + 127) / 255))
+                  }
+                  result.append(255)
+              }
+              return result
+          }
+
+          struct Difference {
+              let mean: Double
+              let maximum: Int
+              let worst: Int
+              let summary: String
+
+              init(_ a: [UInt8], _ b: [UInt8]) {
+                  precondition(a.count == count * 4 && b.count == a.count)
+                  var total = 0, highest = -1, index = 0
+                  var histogram = [Int](repeating: 0, count: 256)
+                  for i in 0..<count {
+                      let start = 4 * i
+                      precondition(a[start + 3] == 255 && b[start + 3] == 255)
+                      var pixel = 0
+                      for offset in start..<(start + 3) {
+                          let error = abs(Int(a[offset]) - Int(b[offset]))
+                          total += error
+                          pixel = max(pixel, error)
+                      }
+                      histogram[pixel] += 1
+                      if pixel > highest { highest = pixel; index = i }
+                  }
+                  func percentile(_ percent: Int) -> Int {
+                      var n = 0
+                      for level in histogram.indices {
+                          n += histogram[level]
+                          if n * 100 >= count * percent { return level }
+                      }
+                      return 255
+                  }
+                  mean = Double(total) / Double(count * 3)
+                  maximum = highest
+                  worst = index
+                  let ranges = [0...0, 1...1, 2...2, 3...5, 6...10, 11...20, 21...50, 51...255]
+                  let bins = ranges.map { String(histogram[$0].reduce(0, +)) }.joined(separator: ",")
+                  let mae = String(format: "%.5f", Double(total) / Double(count * 3))
+                  summary = "meanAbsRGB=\(mae) max=\(highest) p50=\(percentile(50)) p95=\(percentile(95)) p99=\(percentile(99)) bins=\(bins)"
+              }
+          }
+
+          func rgb(_ bytes: [UInt8], _ index: Int) -> [UInt8] {
+              let start = index * 4
+              return [bytes[start + 2], bytes[start + 1], bytes[start]]
+          }
+
+          struct Profile {
+              let name: String
+              let bytes: [UInt8]
+              let supported: Bool
+
+              init?(_ name: String, _ data: Data) {
+                  guard data.count >= 132, data.count <= 16 * 1024 * 1024 else { return nil }
+                  let b = [UInt8](data)
+                  func text(_ start: Int) -> String { String(decoding: b[start..<(start + 4)], as: UTF8.self) }
+                  func int(_ start: Int, _ width: Int = 4) -> Int {
+                      b[start..<(start + width)].reduce(0) { ($0 << 8) | Int($1) }
+                  }
+                  guard text(36) == "acsp", text(16) == "CMYK" else { return nil }
+                  let length = int(0), entries = int(128)
+                  guard length <= b.count, length >= 132 + entries * 12 else { return nil }
+                  var tags: [String] = []
+                  var usable = false
+                  for i in 0..<entries {
+                      let position = 132 + i * 12
+                      let key = text(position)
+                      guard ["A2B0", "A2B1", "A2B2"].contains(key) else { continue }
+                      let start = int(position + 4), size = int(position + 8)
+                      guard size >= 12, start <= length - size else { continue }
+                      let kind = text(start)
+                      let inputs = b[start + 8], outputs = b[start + 9], grid = b[start + 10]
+                      var info = "\(key)=\(kind) \(inputs)->\(outputs) grid=\(grid) bytes=\(size)"
+                      if kind == "mft2", size >= 52 {
+                          info += " inputEntries=\(int(start + 48, 2)) outputEntries=\(int(start + 50, 2))"
+                      }
+                      tags.append(info)
+                      if key != "A2B2", text(20) == "Lab ", inputs == 4, outputs == 3, grid > 1, ["mft1", "mft2"].contains(kind) {
+                          usable = true
+                      }
+                  }
+                  print("PROFILE", name, "bytes=\(length) version=\(b[8]).\(b[9] >> 4) class=\(text(12)) input=CMYK PCS=\(text(20)) intent=\(int(64))", tags.joined(separator: " | "), "supported=\(usable)")
+                  self.name = name
+                  bytes = b
+                  supported = usable
+              }
+          }
+
+          let before = oldMix()
+          print("GRID", side, "x", side, "samples=\(count)", "C,M,Y,K levels", levels)
+          print("METRICS meanAbsRGB averages 19683 channel errors. Max, percentiles and bins measure each pixel's worst channel. Bins 0,1,2,3-5,6-10,11-20,21-50,51-255.")
+          for format in Format.allCases {
+              let plain = format.fixture([])
+              precondition(format.pixels(plain) == before, "Untagged \(format.rawValue) differs from the original ink mix")
+              print("CONTROL \(format.rawValue) untagged=oldMix pixels=\(count)")
+          }
+
+          #if os(macOS)
+          func profiles() -> [Profile] {
+              var result: [Profile] = []
+              var seen = Set<Data>()
+              func inspect(_ name: String, _ data: Data) {
+                  guard data.count >= 132, String(decoding: data[16..<20], as: UTF8.self) == "CMYK",
+                        seen.insert(data).inserted, let profile = Profile(name, data) else { return }
+                  result.append(profile)
+              }
+              for path in ["/System/Library/ColorSync/Profiles", "/Library/ColorSync/Profiles", ProcessInfo.processInfo.environment["RUNNER_TEMP"]! + "/profiles"] {
+                  let directory = URL(fileURLWithPath: path, isDirectory: true)
+                  guard let entries = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: [.skipsHiddenFiles]) else { continue }
+                  let urls = entries.compactMap { $0 as? URL }.sorted { $0.path < $1.path }
+                  for url in urls {
+                      guard let attrs = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                            attrs.isRegularFile == true, let size = attrs.fileSize, (132...16*1024*1024).contains(size),
+                            let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { continue }
+                      inspect(url.lastPathComponent, data)
+                  }
+              }
+              if let data = CGColorSpace(name: CGColorSpace.genericCMYK)?.copyICCData() {
+                  inspect("CGColorSpace.genericCMYK", data as Data)
+              }
+              return result
+          }
+
+          func reference(_ bytes: [UInt8]) -> [UInt8]? {
+              guard let source = CGImageSourceCreateWithData(Data(bytes) as CFData, nil),
+                    let image = CGImageSourceCreateImageAtIndex(source, 0, nil), image.width == side, image.height == side,
+                    let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+                    let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                            space: srgb, bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue) else { return nil }
+              context.interpolationQuality = .none
+              context.setBlendMode(.copy)
+              context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+              guard let rendered = context.makeImage(), rendered.bytesPerRow == 4 * side, let data = rendered.dataProvider?.data else { return nil }
+              let pixels = [UInt8](data as Data)
+              guard pixels.count == count * 4 else { return nil }
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
+              let name = properties?[kCGImagePropertyProfileName as String] as? String ?? "none"
+              print("IMAGEIO", "sourceProfile=\(name)", "components=\(image.colorSpace?.numberOfComponents ?? 0)", "white=\(rgb(pixels, 0))", "richBlack=\(rgb(pixels, count - 1))")
+              return pixels
+          }
+
+          let candidates = profiles().filter { $0.supported }
+          guard !candidates.isEmpty else { print("FAIL no CMYK Lab mft1 or mft2 profile found"); exit(2) }
+          var compared = 0, improved = 0, failed = 0
+          for format in Format.allCases {
+              guard let untagged = reference(format.fixture([])) else {
+                  print("FAIL", format.rawValue, "ImageIO rejected the untagged file")
+                  failed += 1
+                  continue
+              }
+              print("UNTAGGED", format.rawValue, "portable_vs_ImageIO", Difference(before, untagged).summary)
+              for profile in candidates {
+                  let label = "\(format.rawValue) [\(profile.name)]"
+                  let bytes = format.fixture(profile.bytes)
+                  guard let target = reference(bytes), let after = format.pixels(bytes), after.count == before.count else {
+                      print("FAIL", label, "could not decode the tagged file")
+                      failed += 1
+                      continue
+                  }
+                  let original = Difference(before, target), current = Difference(after, target)
+                  print("MAC_TAGGED_VS_UNTAGGED", label, Difference(target, untagged).summary)
+                  print("BEFORE", label, original.summary)
+                  print("AFTER", label, current.summary)
+                  print("RESULT", label, "changedPixels=\(stride(from: 0, to: before.count, by: 4).filter { rgb(before, $0 / 4) != rgb(after, $0 / 4) }.count)", "improved=\(current.mean < original.mean)")
+                  let examples = [0, 8, 72, 648, 5832, count / 2, count - 1, original.worst, current.worst]
+                  var printed = Set<Int>()
+                  for i in examples where printed.insert(i).inserted {
+                      print("EXAMPLE", label, "CMYK=\(inks[i]) ImageIO=\(rgb(target, i)) old=\(rgb(before, i)) new=\(rgb(after, i))")
+                  }
+                  compared += 1
+                  if current.mean < original.mean { improved += 1 }
+              }
+          }
+          print("SUMMARY profiles=\(candidates.count) comparisons=\(compared) improved=\(improved) failed=\(failed)")
+          if compared != candidates.count * Format.allCases.count || failed != 0 { exit(3) }
+          if CommandLine.arguments.contains("--require-improvement"), improved != compared { exit(4) }
+          #else
+          for format in Format.allCases {
+              let invalid = format.fixture([UInt8](repeating: 0, count: 133))
+              precondition(format.pixels(invalid) == before)
+              print("CONTROL \(format.rawValue) invalid odd-length ICC=oldMix")
+          }
+          precondition(Difference(before, before).maximum == 0)
+          print("FIXTURES OK. The ImageIO comparison requires macOS.")
+          #endif
+          SWIFT
+          cat > "$RUNNER_TEMP/run.py" <<'RUNPY'
+          #!/usr/bin/env python3
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+
+          root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path.cwd()
+          here = Path(__file__).resolve().parent
+          sources = root / 'packages'
+          with tempfile.TemporaryDirectory(prefix='cmyk-probe-') as name:
+              work = Path(name)
+              for package, target in [('BoundedInflate', 'BoundedInflate'), ('ImageDecodeXPC', 'ImageDecodeValidation'), ('ImageDecodeXPC', 'ImageDecodeTIFF')]:
+                  shutil.copytree(sources / package / 'Sources' / target, work / 'Sources' / target)
+              shutil.copytree(sources / 'ImageDecodeXPC' / 'Tests' / 'ImageDecodeTIFFTests', work / 'Tests' / 'ImageDecodeTIFFTests')
+              probe = work / 'Sources' / 'Probe'
+              probe.mkdir()
+              shutil.copyfile(here / 'Compare.swift', probe / 'main.swift')
+              (work / 'Package.swift').write_text("""// swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(name: "ProfileTest", platforms: [.macOS(.v12)], targets: [
+              .target(name: "BoundedInflate"),
+              .target(name: "ImageDecodeValidation"),
+              .target(name: "ImageDecodeTIFF", dependencies: ["ImageDecodeValidation", "BoundedInflate"]),
+              .testTarget(name: "ImageDecodeTIFFTests", dependencies: ["ImageDecodeTIFF"]),
+              .executableTarget(name: "Probe", dependencies: ["ImageDecodeTIFF"])
+          ])
+          """)
+              subprocess.run(['swift', 'run', '-c', 'debug', '-j', '3', 'Probe', *sys.argv[2:]], cwd=work, check=True)
+              cmd = ['swift', 'test', '-c', 'debug', '-j', '3']
+              options = ['-solver-memory-threshold=1800000000', '-solver-scope-threshold=10000000']
+              extra = [word for flag in options for word in ('-Xswiftc', '-Xfrontend', '-Xswiftc', flag)]
+              run = subprocess.run(cmd + extra, cwd=work, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              print(run.stdout, flush=True)
+              if run.returncode:
+                  errors = [line for line in run.stdout.splitlines() if '.swift:' in line and ': error:' in line]
+                  if not errors or not all('WindowsBitmapTests.swift:' in line and 'unable to type-check' in line for line in errors):
+                      sys.exit(run.returncode)
+                  print('Retesting all cases with explicit Int and UInt8 types only in the temporary WindowsBitmapTests copy', flush=True)
+                  source = work / 'Tests' / 'ImageDecodeTIFFTests' / 'WindowsBitmapTests.swift'
+                  text = source.read_text()
+                  for v in ['result.pixels', 'buffer']:
+                      pattern = 'stride(from: 0, to: '+v+'.count, by: 4).map {'
+                      assert text.count(pattern) == 1
+                      text = text.replace(pattern, pattern + ' (i: Int) -> [UInt8] in').replace(v+'[$0', v+'[i')
+                  source.write_text(text)
+                  subprocess.run(cmd, cwd=work, check=True)
+          RUNPY
+          cat > "$RUNNER_TEMP/reference.py" <<'REFPY'
+          """Synthetic CMYK inputs for both isolated readers. Use --fixtures-only without Little CMS."""
+          import argparse
+          import ctypes as C
+          import itertools
+          from pathlib import Path
+          from struct import pack
+
+
+          def be(fmt, *args):
+              return pack('>' + fmt, *args)
+
+
+          def lut(bits):
+              ni, no = (256, 256) if bits == 8 else (17, 33)
+              maximum = (1 << bits) - 1
+              data = bytearray(be('4s4x4B9I', b'mft1' if bits == 8 else b'mft2', 4, 3, 3, 0,
+                                  65536, 0, 0, 0, 65536, 0, 0, 0, 65536))
+              if bits == 16:
+                  data.extend(be('HH', ni, no))
+              def put(value):
+                  data.extend(be('B' if bits == 8 else 'H', round(value)))
+              for exponent in (1.35, 1.10, 0.92, 1.45):
+                  for i in range(ni):
+                      put(maximum * (i / (ni - 1)) ** exponent)
+              for c, m, y, k in itertools.product((0, 0.5, 1), repeat=4):
+                  lstar = 100 - 16*c - 22*m - 8*y - 57*k + 7*c*m*k - 4*y*m
+                  astar = (36*m - 27*c - 9*y + 7*c*y - 7*c*m) * (1 - 0.4*k)
+                  bstar = (40*y - 23*c - 17*m + 6*m*y - 6*c*m) * (1 - 0.4*k)
+                  for channel in (2.55*lstar, astar + 128, bstar + 128):
+                      put(channel * (1 if bits == 8 else 256))
+              for weight in (0.17, -0.31, 0.37):
+                  for i in range(no):
+                      x = i / (no - 1)
+                      offset = 0 if i >= no-2 else weight*x*(1-x) * (1 if weight == 0.17 else x-0.5)
+                      put(maximum * (x + offset))
+              return bytes(data)
+
+
+          def profile(bits):
+              d50 = be('3I', 0xf6d6, 0x10000, 0xd32d)
+              name = f'CMYK fixture LUT{bits}'.encode() + b'\0'
+              tags = [(b'desc', be('4s4xI', b'desc', len(name)) + name + bytes(8+70)),
+                      (b'cprt', b'text' + bytes(4) + b'Public domain\0'),
+                      (b'wtpt', b'XYZ ' + bytes(4) + d50),
+                      (b'A2B0', lut(bits))]
+              start = 132 + 12*len(tags)
+              entries, body = bytearray(), bytearray()
+              for tag, payload in tags:
+                  entries.extend(be('4sII', tag, start + len(body), len(payload)))
+                  body.extend(payload + bytes(-len(payload) % 4))
+              header = be('I4xI4s4s4s6H4s', start+len(body), 0x02400000, b'scnr', b'CMYK', b'Lab ',
+                          2026, 12, 25, 0, 0, 0, b'acsp') + bytes(24) + be('I', 1) + d50 + bytes(48)
+              return header + be('I', len(tags)) + entries + body
+
+
+          def tiff(icc, pixels, side):
+              bits = 8 + 2 + 11*12 + 4
+              tags = [(256,4,1,side), (257,4,1,side), (258,3,4,bits), (259,3,1,1),
+                      (262,3,1,5), (273,4,1,bits+8+len(icc)), (277,3,1,4), (278,4,1,side),
+                      (279,4,1,len(pixels)), (284,3,1,1), (34675,7,len(icc),bits+8)]
+              return (pack('<2sHIH', b'II', 42, 8, len(tags)) + b''.join(pack('<HHII', *t) for t in tags)
+                      + pack('<I4H', 0, 8, 8, 8, 8) + icc + pixels)
+
+
+          def psd(icc, pixels, side):
+              resource = be('4sH2xI', b'8BIM', 1039, len(icc)) + icc
+              header = be('4sH6xHIIHHII', b'8BPS', 1, 4, side, side, 8, 4, 0, len(resource))
+              return header + resource + bytes(6) + bytes(255-v for i in range(4) for v in pixels[i::4])
+
+
+          def reference(icc, pixels, path):
+              lib = C.CDLL('liblcms2.so.2')
+              P, U = C.c_void_p, C.c_uint32
+              def call(name, result, *args):
+                  f = getattr(lib, 'cms' + name)
+                  f.argtypes, f.restype = args, result
+                  return f
+              src = call('OpenProfileFromMem', P, P, U)(icc, len(icc))
+              srgb = call('Create_sRGBProfile', P)()
+              lab = call('CreateLab4Profile', P, P)(None)
+              assert src and srgb and lab
+              transform = call('CreateTransform', P, P, U, P, U, U, U)
+              count = len(pixels)//4
+              rgb, pcs = (C.c_uint8 * (3*count))(), (C.c_double * (3*count))()
+              for dst, layout, output in [(srgb, 0x40019, rgb), (lab, 0x4a0018, pcs)]:
+                  handle = transform(src, 0x60021, dst, layout, 1, 0x140)
+                  assert handle
+                  call('DoTransform', None, P, P, P, U)(handle, pixels, output, count)
+                  call('DeleteTransform', None, P)(handle)
+              for p in (src, srgb, lab):
+                  call('CloseProfile', C.c_int, P)(p)
+              path.with_suffix('.rgb').write_bytes(bytes(rgb))
+              with path.with_suffix('.tsv').open('w') as f:
+                  print('C M Y K L a b R G B'.replace(' ', '\t'), file=f)
+                  for i in range(count):
+                      print(*pixels[i*4:i*4+4], *(f'{x:.5f}' for x in pcs[i*3:i*3+3]),
+                            *rgb[i*3:i*3+3], sep='\t', file=f)
+
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('out', type=Path)
+              parser.add_argument('--fixtures-only', action='store_true')
+              args = parser.parse_args()
+              args.out.mkdir(exist_ok=True, parents=True)
+              levels = (0, 53, 128, 197, 255)
+              pixels = b''.join(map(bytes, itertools.product(levels, repeat=4)))
+              side = len(levels)**2
+              for bits in (8, 16):
+                  path = args.out / ('mft1' if bits == 8 else 'mft2')
+                  icc = profile(bits)
+                  path.with_suffix('.icc').write_bytes(icc)
+                  path.with_suffix('.tiff').write_bytes(tiff(icc, pixels, side))
+                  path.with_suffix('.psd').write_bytes(psd(icc, pixels, side))
+                  if not args.fixtures_only:
+                      reference(icc, pixels, path)
+
+
+          if __name__ == '__main__':
+              main()
+          REFPY
+          python3 -B "$RUNNER_TEMP/reference.py" "$RUNNER_TEMP/profiles" --fixtures-only
+          python3 -B "$RUNNER_TEMP/run.py" "$GITHUB_WORKSPACE" --require-improvement
