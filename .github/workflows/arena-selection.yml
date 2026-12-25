@@ -9,7 +9,7 @@ jobs:
   selection:
     if: github.repository == 'maximlafe/telegram-macos'
     runs-on: macos-26-intel
-    timeout-minutes: 75
+    timeout-minutes: 165
     env:
       BASE: fe095f752eeb471941e23c769666250371db29b3
       FIX: 0d00551ad0b6dbe25446ee8b6de37483eb0ebc6a
@@ -35,6 +35,7 @@ jobs:
           swift --version
           build=(swift build -c release --scratch-path .build/bench --product LoomLayoutBench)
           "${build[@]}" > "$RUNNER_TEMP/bench-build.log" 2>&1 || { tail -100 "$RUNNER_TEMP/bench-build.log"; exit 1; }
+          tail -4 "$RUNNER_TEMP/bench-build.log"
           echo "BENCH=$("${build[@]}" --show-bin-path)/LoomLayoutBench" >> "$GITHUB_ENV"
       - name: Build one Release renderer per revision
         shell: bash
@@ -73,6 +74,7 @@ jobs:
           print('SELECTION',sys.argv[2],data['commit'],samples,'median_MB',s['peakMegabytes'],'GPU_ms',s['gpuMsPerFrame'],'CPU_ms_p95',s['cpuMs']['p95'])
           PY
           }
+          echo "Comparing the unchanged chat-selection scene in Release"
           pair "$BASE" base1
           pair "$FIX" fix1
           pair "$FIX" fix2
