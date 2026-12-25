@@ -26,8 +26,10 @@ jobs:
           set -euo pipefail
           swift --version
           git ls-files --eol -- docs Sources/LoomCompiler/Docs | sed -n '1,10p'
-          git archive --format=tar HEAD -- docs Sources/LoomCompiler/Docs | tar -xf -
+          git config --local core.autocrlf false
+          git -c core.autocrlf=false archive --format=tar HEAD -- docs Sources/LoomCompiler/Docs | tar -xf -
           git ls-files --eol -- docs Sources/LoomCompiler/Docs | sed -n '1,10p'
-          git diff --exit-code --ignore-space-at-eol -- docs Sources/LoomCompiler/Docs
+          git diff --exit-code -- docs Sources/LoomCompiler/Docs
+          python -c "from pathlib import Path; docs=[p.read_bytes() for d in ['Sources/LoomCompiler/Docs','docs'] for p in Path(d).rglob('*.md')]; assert docs and all(b'\\r\\n' not in b for b in docs); print(len(docs), 'Markdown files with LF checked')"
           MSYS2_ARG_CONV_EXCL=/STACK: swift test -Xlinker /STACK:8388608 --filter DocsExampleTests 2>&1 | tee docs.log
           grep -E "testEveryLoomExampleOfTheDocumentationCompiles.*passed" docs.log
