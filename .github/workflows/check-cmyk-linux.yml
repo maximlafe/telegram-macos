@@ -1,0 +1,93 @@
+name: CMYK Linux package and helper tests
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/check-cmyk-linux.yml]
+permissions:
+  contents: read
+jobs:
+  image_decode:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: bbdd1fbaaef38edc08d3ef2633914060402d1217
+          persist-credentials: false
+      - name: Fetch pinned Loom
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --depth 1 -- packages/Loom
+          git submodule status packages/Loom
+      - name: Install Swift signing keys
+        if: runner.os == 'Linux'
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.4.4'
+      - name: Check both readers and the isolated process
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version
+          rustup update stable --no-self-update
+          rustup default stable
+          python3 -B tools/test-linux-parsers ImageDecodeTIFFTests ImageDecodeProcessTests
+      - name: Send the four profiled pictures through the running helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >> packages/ImageDecodeXPC/Tests/ImageDecodeProcessTests/ImageDecodeProcessTests.swift <<'SUPPLEMENT'
+
+          extension ImageDecodeProcessTests {
+              func testProfiledCMYKThroughTheClient() throws {
+                  let client = makeClient()
+                  func unpack(_ base64: String) throws -> Data {
+                      try XCTUnwrap(Data(base64Encoded: base64))
+                  }
+                  func check(_ table: String, _ type: String, _ data: Data, _ expected: Data) throws {
+                      let label = "\(table) \(type)"
+                      let result = try XCTUnwrap(decode(client, data).result, label)
+                      XCTAssertEqual(result.typeIdentifier, type, label)
+                      let raster = try XCTUnwrap(result.raster, label)
+                      XCTAssertEqual([raster.width, raster.height], [4, 4], label)
+                      let rgba = Array(try XCTUnwrap(raster.pixels, label).premultipliedRGBA)
+                      guard rgba.count == 64, expected.count == 48 else { return XCTFail(label) }
+                      var worst = 0
+                      for i in 0..<16 {
+                          XCTAssertEqual(rgba[4 * i + 3], 255, label)
+                          for c in 0..<3 {
+                              worst = max(worst, abs(Int(rgba[4 * i + c]) - Int(expected[i * 3 + c])))
+                          }
+                      }
+                      print("HELPER \(label) pixels=16 maxLittleCMSError=\(worst)")
+                      XCTAssertLessThanOrEqual(worst, 1, label)
+                      XCTAssertFalse(client.isPayloadPoisoned(data), label)
+                  }
+                  let mft1 = try unpack("AAAJcAAAAAACQAAAc2NuckNNWUtMYWIgB+oADAAZAAAAAAAAYWNzcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAPbWAAEAAAAA0y0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEZGVzYwAAALQAAABsY3BydAAAASAAAAAWd3RwdAAAATgAAAAUQTJCMAAAAUwAAAgjZGVzYwAAAAAAAAASQ01ZSyBmaXh0dXJlIExVVDgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAdGV4dAAAAABQdWJsaWMgZG9tYWluAAAAWFlaIAAAAAAAAPbWAAEAAAAA0y1tZnQxAAAAAAQDAwAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAABAQECAgIDAwQEBQUGBgcHCAgJCQoKCwwMDQ4ODw8QERESExQUFRYWFxgZGRobHBwdHh8fICEiIyMkJSYnJygpKissLS0uLzAxMjM0NDU2Nzg5Ojs8PT4/P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiZGVmZ2hpamtsbW5vcHFzdHV2d3h5ent9fn+AgYKDhIaHiImKi42Oj5CRkpSVlpeYmZucnZ6foaKjpKWnqKmqq62ur7Cys7S1tri5uru9vr/AwsPExcfIycvMzc7Q0dLT1dbX2drb3d7f4OLj5Obn6Orr7O7v8PLz9Pb3+Pr7/P7/AAEBAgMDBAUGBgcICQoKCwwNDg8QEBESExQVFhYXGBkaGxwdHh8fICEiIyQlJicoKSoqKywtLi8wMTIzNDU2Nzg5Ojs8PT4+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eXp7fH1+f4CBgoOEhYaHiImKi4yNjo+QkZKTlZaXmJmam5ydnp+goaKjpKWmp6mqq6ytrq+wsbKztLW2t7i6u7y9vr/AwcLDxMXGx8nKy8zNzs/Q0dLT1NbX2Nna29zd3t/g4ePk5ebn6Onq6+zt7/Dx8vP09fb3+Pr7/P3+/wACAwQGBwgJCwwNDg8QEhMUFRYXGRobHB0eHyAhIyQlJicoKSorLC0uLzEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2dnp+goaKjpKWmp6ipqqusra6vsLGysrO0tba3uLm6u7y9vr/AwcLDw8TFxsfIycrLzM3Oz9DR0tLT1NXW19jZ2tvc3d7f4ODh4uPk5ebn6Onq6+zt7e7v8PHy8/T19vf4+fn6+/z9/v8AAAAAAQEBAQICAgMDAwQEBQUFBgYHBwgICQkKCgsLDA0NDg4PEBARERITExQVFRYXFxgZGRobHBwdHh8fICEiIiMkJSYmJygpKiorLC0uLy8wMTIzNDU2Nzc4OTo7PD0+P0BBQkNEREVGR0hJSktMTU5PUFFSU1RVV1hZWltcXV5fYGFiY2RlZmhpamtsbW5vcHJzdHV2d3h6e3x9fn+BgoOEhYaIiYqLjI6PkJGTlJWWl5mam5yen6Cho6Slpqipqqytrq+xsrO1tre5uru8vr/AwsPExsfIysvNzs/R0tPV1tfZ2tzd3uDh4+Tl5+jq6+zu7/Hy8/X2+Pn7/P7//4CAtoCAboCA9XyUrHyQY32M63eoonmgWXuY45J4mo55Uot71o6NjouKRYiIyYmigYecOIWVx6Rvfp1yNpZ2uKCGb5mFJpOEqJudYJaXF5CR63J0onV3WXh54HCImHOHT3aF1m2cjnGXRXWRz4NqiIJvQoJzwoCAe4CANYCAtX2Wb36RKH6NspNgbo9nKotto5B4X415G4p7lI6OUIuMC4iJ1mVpjmpuRXByzGR9g2p+O29+wmOReWmOMG+KunRednZkMnhrrXJzaXV2JXh4oXKIXHSHGHeFnoJSXoJbH4Fkj4FpT4FuD4Fyf4CAQICAAICAAAECBAUGBwgJCgwNDg8QERMUFRYXGBkbHB0eHyAhIiQlJicoKSorLS4vMDEyMzQ2Nzg5Ojs8PT4/QUJDREVGR0hJSktMTk9QUVJTVFVWV1hZWltdXl9gYWJjZGVmZ2hpamtsbW5vcHFydHV2d3h5ent8fX5/gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp+goKGio6SlpqeoqaqrrK2ur7CxsrO0tba2t7i5uru8vb6/wMHCw8PExcbHyMnKy8zNzs7P0NHS09TV1tfX2Nna29zd3t7f4OHi4+Tl5ubn6Onq6+zs7e7v8PHy8vP09fb39/j5+vv8/f3+/wABAgMFBgcICQoLDA4PEBESExQVFhcZGhscHR4fICEiIyQlJicoKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0tMTU5PUFFSU1RVVldYWVpbXF1eX19gYWJjZGVmZ2hpamtsbW1ub3BxcnN0dXZ3eHl6ent8fX5/gIGCg4SFhYaHiImKi4yNjo+QkZKSk5SVlpeYmZqbnJ2en6CgoaKjpKWmp6ipqqusra6vsLGys7S0tba3uLm6u7y9vr/AwcLDxMXGx8jJysvMzc7P0NHS09TV19jZ2tvc3d7f4OHi4+Tl5ujp6uvs7e7v8PHz9PX29/j5+vz9/v8AAQICAwQFBgcICAkKCwwNDg4PEBESExQVFhcXGBkaGxwdHh8gISIjJCUmJygpKissLC0uLzAxMjM0NTY4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUlNUVVZXWFlaW1xdXl9gYmNkZWZnaGlqa2xtb3BxcnN0dXZ3eHl7fH1+f4CBgoOEhoeIiYqLjI2Oj5CSk5SVlpeYmZqbnJ2foKGio6SlpqeoqaqrrK2vsLGys7S1tre4ubq7vL2+v8DBwsPExcbHycrLzM3Oz9DR0tPT1NXW19jZ2tvc3d7f4OHi4+Tl5ufo6Onq6+zt7u/w8fHy8/T19vf3+Pn6+/z9/f7/AA==")
+                  let mft1RGB = try unpack("////cXFxAAAAmpWPgOf/+LLt8++Xb6L6mNKf4ZhySjwosdfLloejn6aCi4mFmpaS")
+                  try check("mft1", "public.tiff", unpack("SUkqAAgAAAALAAABBAABAAAABAAAAAEBBAABAAAABAAAAAIBAwAEAAAAkgAAAAMBAwABAAAAAQAAAAYBAwABAAAABQAAABEBBAABAAAACgoAABUBAwABAAAABAAAABYBBAABAAAABAAAABcBBAABAAAAQAAAABwBAwABAAAAAQAAAHOHBwBwCQAAmgAAAAAAAAAIAAgACAAIAA==") + mft1 + unpack("AAAAAAAAAP//////gICAgP8AAAAA/wAAAAD/AP//AAD/AP8AAP//ADWAxf/FNYAAgMU1gMWA/zU1NTXFxcXFNQ=="), mft1RGB)
+                  try check("mft1", "com.adobe.photoshop-image", unpack("OEJQUwABAAAAAAAAAAQAAAAEAAAABAAIAAQAAAAAAAAJfDhCSU0EDwAAAAAJcA==") + mft1 + unpack("AAAAAAAA//8AfwD//wAA/8o6fzrKOv//AH//AP8A/wB/yjp/yjr//wB///8A/wAAOn/KAMo6/wAAf////////wD/f8o6yg=="), mft1RGB)
+                  let mft2 = try unpack("AAAEuAAAAAACQAAAc2NuckNNWUtMYWIgB+oADAAZAAAAAAAAYWNzcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAPbWAAEAAAAA0y0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEZGVzYwAAALQAAABtY3BydAAAASQAAAAWd3RwdAAAATwAAAAUQTJCMAAAAVAAAANoZGVzYwAAAAAAAAATQ01ZSyBmaXh0dXJlIExVVDE2AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHRleHQAAAAAUHVibGljIGRvbWFpbgAAAFhZWiAAAAAAAAD21gABAAAAANMtbWZ0MgAAAAAEAwMAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAABEAIQAABhAPdBq4J2U1P0QbU9xkbXW8h7uaXq2bwWvVxeqj//8AAAwgGf4omje3RzdXCGcdd22H8pinqYa6jcu53QfudP//AAAT+SXLNuFHgVfNZ9Z3qIdMlsimIbVaxHjTe+Jn8T3//wAABJgMjhaZIkwvZj2+TTVds28ngX+UsKivvXHS7+kg////AIAAgAC2U4AAgABtpoAAgAD0zXuAlACsIHxmkABjc31NjADqmncAqACh7XjNoABZQHqamADi85IAd4CaRo5meTNRmorNeubWM42AjQCNhorNimZE2ogah83Jc4kAooCAxoczm5o4GoVmlLPG5qQAbwB+OpzNcmY1jZWadc23mp+AhgBu7ZkzhM0mQJLmg5qoTZsAnQBfoJWalzMW85AzkWbqmnKAdICh7XUzds1ZQHfmeRrgZm/AiICXunMAhs1PDXZAhRrWM20AnICNhnDNls1E2nSakRrOjYLAaoCIG4Izbs1BqoGmcxrBzYAAgAB7W4AAgAA06oAAgAC1DX1AlYBum33NkTMoKn5ajOaygJMAYIBuSo8zZs0qE4tmbRqjM5BAd4Be/Y0AeTMaxonAeuaT5o2AjoBPsIrNi5oLeogaiLPWM2UAaQCNhmpmbZpE2m/NcjPMAGQAfQCDU2mafZo6pm8zfjPBzWMAkQB5IGjNjZowc26aijO6JnOAXYB18HYAZGYxuniAa02tZnKAcwBpMHUzdZok+nfmeDOgpnGAiIBccHRmhs0YOndNhRqeGoIAUgBeWoGaWzMemoEzZGaOzYEAaQBPDYDNbZoPTYCacjN/gIAAgAA/wIAAgAAAAIAAgAAAAAlREo0bsiTCLb02oT9wSClQzFlZYdFqM3J/erWC1orhktaataJ/qjOx0blZwMvIKM9v1qDdvOTC67LyjPf///8AAAkgEgkavSNBK5kzxzvQQ7hLglMyWsxiU2nLcTh4noAAh2GOx5Y0naylM6zNtH28R8QvzDjUZty+5ULt9vf///8AAAaoDZIUuxwdI7UrfTNyO49Dz0wvVKldOWXbbot3Q4AAiLyRdJokosarVrPQvDDEcMyN1ILcSuPi60Tybff///8=")
+                  let mft2RGB = try unpack("////cHBwAAAAmpWOgOf/+rLt8u+Wb6L6mNKg4ZlzSjwostfKloeinqaDi4mEmZWQ")
+                  try check("mft2", "public.tiff", unpack("SUkqAAgAAAALAAABBAABAAAABAAAAAEBBAABAAAABAAAAAIBAwAEAAAAkgAAAAMBAwABAAAAAQAAAAYBAwABAAAABQAAABEBBAABAAAAUgUAABUBAwABAAAABAAAABYBBAABAAAABAAAABcBBAABAAAAQAAAABwBAwABAAAAAQAAAHOHBwC4BAAAmgAAAAAAAAAIAAgACAAIAA==") + mft2 + unpack("AAAAAAAAAP//////gICAgP8AAAAA/wAAAAD/AP//AAD/AP8AAP//ADWAxf/FNYAAgMU1gMWA/zU1NTXFxcXFNQ=="), mft2RGB)
+                  try check("mft2", "com.adobe.photoshop-image", unpack("OEJQUwABAAAAAAAAAAQAAAAEAAAABAAIAAQAAAAAAAAExDhCSU0EDwAAAAAEuA==") + mft2 + unpack("AAAAAAAA//8AfwD//wAA/8o6fzrKOv//AH//AP8A/wB/yjp/yjr//wB///8A/wAAOn/KAMo6/wAAf////////wD/f8o6yg=="), mft2RGB)
+                  XCTAssertEqual(backend.launches, 1)
+              }
+          }
+          SUPPLEMENT
+          python3 -B tools/test-linux-parsers ImageDecodeProcessTests
+          grep -q 'name="testProfiledCMYKThroughTheClient"' .build/linux-parsers/ImageDecodeProcessTests.xml
+      - name: Test validation, caching, core and XPC
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B tools/test-linux-parsers ImageDecodeValidationTests ImageDecodeCoreTests ImageDecodeCacheTests ImageDecodeXPCTests
