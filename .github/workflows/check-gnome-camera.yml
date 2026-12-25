@@ -1,0 +1,110 @@
+name: GNOME 46 camera settings on a private display
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/check-gnome-camera.yml]
+permissions: {}
+jobs:
+  camera:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install GNOME Settings, Xvfb and English screen text recognition
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            gnome-control-center dbus-daemon xvfb xauth python3-pil tesseract-ocr fonts-dejavu-core \
+            > "$RUNNER_TEMP/gnome-install.log" 2>&1 || { tail -60 "$RUNNER_TEMP/gnome-install.log"; exit 1; }
+          dpkg-query -W gnome-control-center xvfb python3-pil tesseract-ocr
+          [[ "$(dpkg-query -W -f='${Version}' gnome-control-center)" =~ ^([0-9]+:)?46\. ]]
+      - name: Compare Privacy overview and Cameras on independent displays
+        shell: bash
+        run: |
+          set -euo pipefail
+          for device in /dev/video* /dev/media* /dev/v4l /dev/snd; do
+            if [[ -e "$device" ]]; then echo "::error::This diagnostic needs a runner without capture devices"; exit 1; fi
+          done
+          probe="$RUNNER_TEMP/gnome-camera-probe.py"
+          cat > "$probe" <<'PY'
+          import io
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+          from PIL import Image, ImageGrab
+
+          os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+          expected = sys.argv[1]
+          command = ["gnome-control-center", "privacy"]
+          if expected == "camera":
+              command.append("camera")
+          print("Cold start", *command)
+
+          def observe():
+              screen = ImageGrab.grab(xdisplay=os.environ["DISPLAY"]).convert("L")
+              box = screen.getbbox()
+              if not box:
+                  return "blank", ""
+              screen = screen.crop(box)
+              frame = io.BytesIO()
+              screen.resize((screen.width * 2, screen.height * 2), Image.Resampling.LANCZOS).save(frame, "PNG")
+              read = subprocess.run(
+                  ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11", "--dpi", "192"],
+                  input=frame.getvalue(), stdout=subprocess.PIPE, timeout=12, check=True,
+              )
+              words = re.sub("[^a-z]+", " ", read.stdout.decode().lower()).strip()
+              overview = "screen lock" in words and ("control camera access" in words or "automatic problem reporting" in words)
+              camera = "camera access" in words and any(label in words for label in (
+                  "allow permitted apps to use cameras",
+                  "no sandboxed apps have asked for camera access",
+                  "sandboxed apps have been given permission to use cameras",
+              ))
+              if overview == camera:
+                  return "ambiguous" if camera else "unrecognized", words
+              return "camera" if camera else "overview", words
+
+          app = subprocess.Popen(command)
+          try:
+              deadline = time.monotonic() + 50
+              hits = 0
+              last = None
+              while time.monotonic() < deadline:
+                  time.sleep(1)
+                  if app.poll() is not None:
+                      sys.exit(f"Settings exited before verification (exit {app.returncode})")
+                  page, words = observe()
+                  if (page, words) != last:
+                      print(f"Observed {page} on the private Xvfb display. OCR: {words[:1000]}")
+                      last = page, words
+                  hits = hits + 1 if page == expected else 0
+                  if hits == 2:
+                      print(f"PASS {expected} visible in two consecutive frames")
+                      break
+              else:
+                  sys.exit(f"Expected {expected}, last observation was {last[0] if last else 'none'}")
+          finally:
+              if app.poll() is None:
+                  app.terminate()
+                  try:
+                      app.wait(timeout=3)
+                  except subprocess.TimeoutExpired:
+                      app.kill()
+                      app.wait()
+          PY
+          status=0
+          for page in overview camera; do
+            echo "::group::Cold start for $page"
+            profile="$(mktemp -d "$RUNNER_TEMP/gnome-XXXXXX")"
+            mkdir -m 700 "$profile/runtime"
+            timeout 85s env -i PATH=/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME="$profile" \
+              XDG_RUNTIME_DIR="$profile/runtime" XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=x11 \
+              GSETTINGS_BACKEND=memory GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=none OMP_THREAD_LIMIT=1 \
+              xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' \
+              dbus-run-session -- /usr/bin/python3 -Bu "$probe" "$page" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
