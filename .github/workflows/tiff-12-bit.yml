@@ -1,0 +1,171 @@
+name: Read 12-bit TIFF files on Linux and Windows
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/tiff-12-bit.yml]
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f75038cb3a3084258da15736a82a7c8c5ee3e45f
+          persist-credentials: false
+      - name: Fetch pinned Loom
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --depth 1 -- packages/Loom
+          git submodule status packages/Loom
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Run ImageDecodeProcessTests with the packaged helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version
+          git rev-parse HEAD
+          python -B tools/test-linux-parsers ImageDecodeTIFFTests
+          rustup update stable --no-self-update
+          rustup default stable
+          bash core-xprojects/loom-media/build.sh
+          flags=(--build-system native --package-path packages/ImageDecodeXPC -c release -Xswiftc -enable-testing -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH)
+          swift test "${flags[@]}" --filter ImageDecodeProcessTests 2>&1 | tee process.log
+          grep -E "testTwelveBitTIFFThroughTheClient.*passed" process.log
+          export TIFF_SAMPLE_FOLDER="$(cygpath -m "$RUNNER_TEMP")/tiff-samples"
+          mkdir -p "$TIFF_SAMPLE_FOLDER"
+          (
+          cd "$TIFF_SAMPLE_FOLDER"
+          python - <<'PYTHON'
+          from pathlib import Path
+          from struct import pack
+          out = Path.cwd()
+
+          def write(kind, bits, order):
+              width, height = 5, 2
+              colors = 1 << bits
+              values = [0, colors // 4, colors // 2, colors * 3 // 4, colors - 1]
+              samples = 3 if kind == 'rgb' else 1
+              def encoded(row):
+                  if samples == 3:
+                      row = [v for i in row for v in [i, colors - 1 - i, i // 2]]
+                  if bits == 16:
+                      return pack(order + 'H'*len(row), *row)
+                  stream = ''.join(format(i, f'0{bits}b') for i in row)
+                  stream += '0' * (-len(stream) % 8)
+                  return int(stream, 2).to_bytes(len(stream) // 8, 'big')
+              rows = [encoded(values), encoded(values[::-1])]
+              raw = b''.join(rows)
+              tags = {256: (4,[width]), 257:(4,[height]), 258:(3,[bits]*samples), 259:(3,[1]), 262:(3,[{'rgb':2,'gray':1,'palette':3}[kind]]), 273:(4,[8]), 277:(3,[samples]), 278:(4,[height]), 279:(4,[len(raw)]), 284:(3,[1])}
+              if kind == 'palette':
+                  stripe = [round(i * 65535 / (colors-1)) for i in range(colors)]
+                  tags[320] = 3, stripe + stripe[::-1] + [0]*colors
+              offset = 8 + len(raw)
+              table = pack(order+'H', len(tags))
+              extra = b''
+              for tag, (t, vals) in sorted(tags.items()):
+                  blob = pack(order + ('H' if t == 3 else 'I')*len(vals), *vals)
+                  if len(blob)>4:
+                      field = pack(order+'I',offset+6+12*len(tags)+len(extra))
+                      extra += blob
+                  else:
+                      field = blob.ljust(4,b'\0')
+                  table += pack(order+'HHI',tag,t,len(vals)) + field
+              ident = 'le' if order == '<' else 'be'
+              target = out / f'{kind}-{bits}-{ident}.tiff'
+              target.write_bytes((b'II' if order=='<' else b'MM') + pack(order+'HI',42,offset) + raw + table + b'\0'*4 + extra)
+          if __name__ == '__main__':
+              for order in ('<','>'):
+                  for kind,bits in [('gray',8),('gray',12),('rgb',8),('rgb',12),('palette',8),('palette',16)]:
+                      write(kind,bits,order)
+          PYTHON
+          sha256sum *.tiff
+          )
+          cat >> packages/ImageDecodeXPC/Tests/ImageDecodeProcessTests/ImageDecodeProcessTests.swift <<'SUPPLEMENT'
+
+          extension ImageDecodeProcessTests {
+              func testMeasureTIFFSampleDepths() throws {
+                  let client = makeClient()
+                  let folder = try XCTUnwrap(ProcessInfo.processInfo.environment["TIFF_SAMPLE_FOLDER"])
+                  let names = try FileManager.default.contentsOfDirectory(atPath: folder).filter { $0.hasSuffix(".tiff") }.sorted()
+                  XCTAssertEqual(names.count, 12)
+                  for name in names {
+                      let bytes = try Data(contentsOf: URL(fileURLWithPath: folder).appendingPathComponent(name))
+                      let full = decode(client, bytes, ImageDecodeOptions(thumbnail: false))
+                      let small = decode(client, bytes, ImageDecodeOptions(maxPixelSize: 3))
+                      func observed(_ outcome: ImageDecodeOutcome) -> String {
+                          guard let answer = outcome.result else { return String(describing: outcome) }
+                          guard let image = answer.raster else { return "metadata" }
+                          return "\(image.width)x\(image.height)"
+                      }
+                      print("DEPTH", name, "full", observed(full), "thumb", observed(small), "launches", backend.launches)
+                      if name.contains("-12-") {
+                          let pixels = try XCTUnwrap(full.result?.raster?.pixels, name)
+                          let expected: [UInt8] = name.hasPrefix("gray") ? [0, 0, 0, 255, 64, 64, 64, 255, 128, 128, 128, 255, 191, 191, 191, 255, 255, 255, 255, 255, 255, 255, 255, 255, 191, 191, 191, 255, 128, 128, 128, 255, 64, 64, 64, 255, 0, 0, 0, 255] : [0, 255, 0, 255, 64, 191, 32, 255, 128, 127, 64, 255, 191, 64, 96, 255, 255, 0, 127, 255, 255, 0, 127, 255, 191, 64, 96, 255, 128, 127, 64, 255, 64, 191, 32, 255, 0, 255, 0, 255]
+                          XCTAssertEqual(Array(pixels.premultipliedRGBA), expected, name)
+                      }
+                      if name.contains("-8-") || name.contains("-12-") {
+                          XCTAssertEqual(observed(full), "5x2")
+                          XCTAssertEqual(observed(small), "3x1")
+                      }
+                  }
+                  XCTAssertEqual(backend.launches, 1)
+              }
+          }
+          SUPPLEMENT
+          swift test "${flags[@]}" --filter testMeasureTIFFSampleDepths 2>&1 | tee extra.log
+          grep -E "testMeasureTIFFSampleDepths.*passed" extra.log
+  image_decode:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f75038cb3a3084258da15736a82a7c8c5ee3e45f
+          persist-credentials: false
+      - name: Fetch pinned Loom
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --depth 1 -- packages/Loom
+          git submodule status packages/Loom
+      - name: Install Swift signing keys
+        if: runner.os == 'Linux'
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.4.4'
+      - name: Check both readers and the isolated process
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version
+          git rev-parse HEAD
+          rustup update stable --no-self-update
+          rustup default stable
+          python3 -B tools/test-linux-parsers ImageDecodeTIFFTests ImageDecodeProcessTests
+          grep -q 'name="testTwelveBitTIFFThroughTheClient"' .build/linux-parsers/ImageDecodeProcessTests.xml
+      - name: Test validation, caching, core and XPC
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B tools/test-linux-parsers ImageDecodeValidationTests ImageDecodeCoreTests ImageDecodeCacheTests ImageDecodeXPCTests
