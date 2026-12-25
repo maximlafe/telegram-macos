@@ -1,4 +1,4 @@
-name: Check preview CPU timing and documentation examples on Windows
+name: Check the Windows preview CPU threshold on the original Loom revision
 on:
   push:
     branches: [ci/launch-3299]
@@ -13,8 +13,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: maximlafe/Loom
-          ref: 0d00551ad0b6dbe25446ee8b6de37483eb0ebc6a
+          repository: TelegramMessenger/Loom
+          ref: fe095f752eeb471941e23c769666250371db29b3
           persist-credentials: false
       - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
         with:
@@ -24,6 +24,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = fe095f752eeb471941e23c769666250371db29b3
           swift --version
           root="$(cygpath -u "$RUNNER_TEMP")/lm"
           mkdir -p "$root"
