@@ -1,0 +1,248 @@
+name: Check 12-bit TIFF through the Linux and Windows image clients
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/tiff12-clients.yml]
+permissions:
+  contents: read
+jobs:
+  clients:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            python: python
+          - os: ubuntu-24.04
+            python: python3
+    env:
+      PYTHON: ${{ matrix.python }}
+      REVISION: b888a699f99afee44a9e00b12a473279ace1ff8c
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.REVISION }}
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Install Swift signing keys
+        if: runner.os == 'Linux'
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.4.4'
+      - name: Check the revision and fetch the pinned Loom sources
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          for attempt in 1 2 3 4; do
+            git submodule update --init --depth 1 -- packages/Loom && break
+            if [[ "$attempt" == 4 ]]; then exit 1; fi
+            sleep "$((attempt * 10))"
+          done
+          git submodule status packages/Loom
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$(git rev-parse HEAD:packages/Loom)"
+          test -s packages/Loom/Devkit/media/Cargo.lock
+          test -s packages/ImageDecodeXPC/Tests/ImageDecodeHEIFTests/Samples/mp12.heic
+          test -s packages/ImageDecodeXPC/Tests/ImageDecodeHEIFTests/Samples/plain.avif
+          swift --version
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Run the TIFF and HEIF reader suites
+        run: |
+          set -euo pipefail
+          "$PYTHON" -B tools/test-linux-parsers ImageDecodeTIFFTests ImageDecodeHEIFTests
+      - name: Build loom_media and run the complete isolated client suite
+        run: |
+          set -euo pipefail
+          mkdir -p .build
+          cat > .build/tiff12-swift.py <<'WRAPPER'
+          import subprocess, sys
+          command = sys.argv[1:]
+          if command[:2] in (["swift", "build"], ["swift", "test"]):
+              command[2:2] = ["--build-system", "native"]
+          sys.exit(subprocess.call(command))
+          WRAPPER
+          "$PYTHON" -B tools/test-linux-parsers ImageDecodeProcessTests --prefix "$PYTHON -B .build/tiff12-swift.py"
+          "$PYTHON" -B - <<'REPORTS'
+          from pathlib import Path
+          import sys
+          from xml.etree import ElementTree
+
+          windows = sys.platform == "win32"
+          reports = Path(".build") / ("windows-parsers" if windows else "linux-parsers")
+          required = {
+              "ImageDecodeTIFFTests": [
+                  "testSamplesOfEveryDepthInBothByteOrders",
+                  "testUnsupportedAndOversizedFilesAreRefused",
+                  "testTwelveBitRowsStartOnAByteBoundary",
+                  "testTwelveBitStripsAndUnsupportedCombinations",
+              ],
+              "ImageDecodeHEIFTests": ["testPhotosMadeByImageIOReportWhatImageIOReports"],
+              "ImageDecodeProcessTests": [
+                  "testTwelveBitTIFFThroughTheClient",
+                  "testFloatUInt32AndYCbCrTIFFsComeThroughTheClient",
+                  "testHEICAndAVIFPhotosAreMeasuredByTheHelper",
+              ],
+          }
+          if windows:
+              required["ImageDecodeProcessTests"] += [
+                  "testWindowsPDFPagesProbeScalingAndColorSpace",
+                  "testWindowsPDFRejectionsBombsAndRecovery",
+                  "testWindowsPDFLockdownPersistsInTheHelper",
+              ]
+          for suite, names in required.items():
+              cases = list(ElementTree.parse(reports / (suite + ".xml")).iter("testcase"))
+              passed = {case.get("name") for case in cases if not any(
+                  case.find(tag) is not None for tag in ("skipped", "failure", "error"))}
+              for name in names:
+                  if name not in passed:
+                      raise SystemExit(f"{suite}.{name} missing or did not pass")
+                  print(f"{suite}.{name} passed")
+          REPORTS
+      - name: Check exact 12-bit pixels, thumbnails and controls in a temporary test package
+        env:
+          TIFF_SAMPLE_FOLDER: ${{ runner.temp }}/tiff12-samples
+        run: |
+          set -euo pipefail
+          "$PYTHON" -B - <<'FIXTURES'
+          from pathlib import Path
+          from struct import pack
+          import hashlib, os
+          out = Path(os.environ["TIFF_SAMPLE_FOLDER"])
+          out.mkdir(parents=True, exist_ok=True)
+
+          def write(kind, bits, order):
+              width, height = 5, 2
+              colors = 1 << bits
+              values = [0, colors // 4, colors // 2, colors * 3 // 4, colors - 1]
+              samples = 3 if kind == 'rgb' else 1
+              def encoded(row):
+                  if samples == 3:
+                      row = [v for i in row for v in [i, colors - 1 - i, i // 2]]
+                  if bits == 16:
+                      return pack(order + 'H'*len(row), *row)
+                  stream = ''.join(format(i, f'0{bits}b') for i in row)
+                  stream += '0' * (-len(stream) % 8)
+                  return int(stream, 2).to_bytes(len(stream) // 8, 'big')
+              rows = [encoded(values), encoded(values[::-1])]
+              raw = b''.join(rows)
+              tags = {256: (4,[width]), 257:(4,[height]), 258:(3,[bits]*samples), 259:(3,[1]), 262:(3,[{'rgb':2,'gray':1,'palette':3}[kind]]), 273:(4,[8]), 277:(3,[samples]), 278:(4,[height]), 279:(4,[len(raw)]), 284:(3,[1])}
+              if kind == 'palette':
+                  stripe = [round(i * 65535 / (colors-1)) for i in range(colors)]
+                  tags[320] = 3, stripe + stripe[::-1] + [0]*colors
+              offset = 8 + len(raw)
+              table = pack(order+'H', len(tags))
+              extra = b''
+              for tag, (t, vals) in sorted(tags.items()):
+                  blob = pack(order + ('H' if t == 3 else 'I')*len(vals), *vals)
+                  if len(blob)>4:
+                      field = pack(order+'I',offset+6+12*len(tags)+len(extra))
+                      extra += blob
+                  else:
+                      field = blob.ljust(4,b'\0')
+                  table += pack(order+'HHI',tag,t,len(vals)) + field
+              ident = 'le' if order == '<' else 'be'
+              target = out / f'{kind}-{bits}-{ident}.tiff'
+              target.write_bytes((b'II' if order=='<' else b'MM') + pack(order+'HI',42,offset) + raw + table + b'\0'*4 + extra)
+          if __name__ == '__main__':
+              for order in ('<','>'):
+                  for kind,bits in [('gray',8),('gray',12),('rgb',8),('rgb',12),('palette',8),('palette',16)]:
+                      write(kind,bits,order)
+          for line in """740772d84e9a8cbf1742c318ccf8b6fa71c8a5fb35b933b23deb11f6a5a15c17  gray-12-be.tiff
+          6025efec62d0a0111c0b2a8803ea531557289da9adb2fdffd36a840a101b5745  gray-12-le.tiff
+          811aca95967e28721dbe409ed237b33ae92c006440aa04e64eb64d84b0828421  gray-8-be.tiff
+          e6840fa502555358777da171eb60e3a28c161d93335868e81bea7789590c6af5  gray-8-le.tiff
+          9d92b7bb54f36586bec889f33071b600f9b5973d3014ba50094c4311e290caa2  palette-16-be.tiff
+          e52b9bd5dca326eb017649a422bc42c9e96fc6b621ed4b2efca0bc73b192f832  palette-16-le.tiff
+          80d4f2cb71eca989b5e1a32c627d063435e193d25ec48624ed812572bdfdce91  palette-8-be.tiff
+          bd064f8e00b5a579d6f28229d7d2aceb7bc2c5362905ec296a273c099da8669d  palette-8-le.tiff
+          217970ee6656d32d5ba8555e255073cc228dbdc2cb1ddbf0eb2943efa32b1bd3  rgb-12-be.tiff
+          3e800f7eb8f7bcda226eff7b3e4354ff0f9044bd2ed0ea67777aaec7334ae4c9  rgb-12-le.tiff
+          b2494bab4b8369c48a49fb6f8289e22c86dc500d781d0b103c93f7d6c9a606b6  rgb-8-be.tiff
+          a70208d727a7a14dba3da0f469ed98cdec53b7ba91242e27d3c7c5ed0e772cd3  rgb-8-le.tiff""".splitlines():
+              expected, name = line.split()
+              if hashlib.sha256((out / name).read_bytes()).hexdigest() != expected:
+                  raise SystemExit(f"Unexpected TIFF fixture: {name}")
+          print("Verified all 12 TIFF fixtures against the reference checksums.")
+          FIXTURES
+          cat > .build/TIFFExtra.swift <<'SWIFT'
+          extension ImageDecodeProcessTests {
+              func testMeasureTIFFSampleDepths() throws {
+                  let client = makeClient()
+                  let folder = try XCTUnwrap(ProcessInfo.processInfo.environment["TIFF_SAMPLE_FOLDER"])
+                  let names = try FileManager.default.contentsOfDirectory(atPath: folder).filter { $0.hasSuffix(".tiff") }.sorted()
+                  XCTAssertEqual(names.count, 12)
+                  for name in names {
+                      let bytes = try Data(contentsOf: URL(fileURLWithPath: folder).appendingPathComponent(name))
+                      let full = decode(client, bytes, ImageDecodeOptions(thumbnail: false))
+                      let small = decode(client, bytes, ImageDecodeOptions(maxPixelSize: 3))
+                      func observed(_ outcome: ImageDecodeOutcome) -> String {
+                          guard let answer = outcome.result else { return String(describing: outcome) }
+                          guard let image = answer.raster else { return "metadata" }
+                          return "\(image.width)x\(image.height)"
+                      }
+                      print("DEPTH", name, "full", observed(full), "thumb", observed(small), "launches", backend.launches)
+                      if name.contains("-12-") {
+                          let pixels = try XCTUnwrap(full.result?.raster?.pixels, name)
+                          let expected: [UInt8] = name.hasPrefix("gray") ? [0, 0, 0, 255, 64, 64, 64, 255, 128, 128, 128, 255, 191, 191, 191, 255, 255, 255, 255, 255, 255, 255, 255, 255, 191, 191, 191, 255, 128, 128, 128, 255, 64, 64, 64, 255, 0, 0, 0, 255] : [0, 255, 0, 255, 64, 191, 32, 255, 128, 127, 64, 255, 191, 64, 96, 255, 255, 0, 127, 255, 255, 0, 127, 255, 191, 64, 96, 255, 128, 127, 64, 255, 64, 191, 32, 255, 0, 255, 0, 255]
+                          XCTAssertEqual(Array(pixels.premultipliedRGBA), expected, name)
+                      }
+                      if name.contains("-8-") || name.contains("-12-") {
+                          XCTAssertEqual(observed(full), "5x2")
+                          XCTAssertEqual(observed(small), "3x1")
+                      } else {
+                          guard case .terminalFailure = full, case .terminalFailure = small else {
+                              return XCTFail("Unexpected result for " + name)
+                          }
+                      }
+                  }
+                  XCTAssertEqual(backend.launches, 1)
+              }
+          }
+          SWIFT
+          "$PYTHON" -B - <<'EXTRA' 2>&1 | tee .build/tiff12-extra.log
+          import runpy, shutil, subprocess
+          from contextlib import ExitStack
+          from pathlib import Path
+
+          tools = runpy.run_path("tools/test-linux-parsers")
+          platform = tools["PLATFORM"]
+          package = Path.cwd() / "packages/ImageDecodeXPC"
+          suite = "ImageDecodeProcessTests"
+          scratch = Path.cwd() / ".build" / (platform + "-parsers")
+          manifest = tools["described"](package, scratch, [])
+          selection = tools["closure"](manifest, suite, platform)
+          with ExitStack() as cleanup:
+              copy = tools["sibling_keeping_relative_paths"](package, cleanup)
+              shutil.copytree(package, copy, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".build"), ignore_dangling_symlinks=True)
+              source = (package / "Package.swift").read_text(encoding="utf-8")
+              (copy / "Package.swift").write_text(tools["portable_manifest"](source, *selection), encoding="utf-8")
+              with (copy / "Tests" / suite / (suite + ".swift")).open("a", encoding="utf-8") as file:
+                  file.write("\n" + Path(".build/TIFFExtra.swift").read_text(encoding="utf-8"))
+              subprocess.run(["swift", "test", "--build-system", "native", "--enable-swift-testing",
+                              "--package-path", str(copy), "--scratch-path", str(scratch / suite),
+                              *tools["OPTIMIZED"], *tools["ALLOW_NEWER_VISUAL_STUDIO"],
+                              "--filter", "testMeasureTIFFSampleDepths"], check=True)
+          EXTRA
+          grep -E 'testMeasureTIFFSampleDepths.*passed' .build/tiff12-extra.log
+          git diff --exit-code -- packages/ImageDecodeXPC
+      - name: Run validation, core, caching and XPC regression tests
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          "$PYTHON" -B tools/test-linux-parsers ImageDecodeValidationTests ImageDecodeCoreTests ImageDecodeCacheTests ImageDecodeXPCTests
