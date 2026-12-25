@@ -25,19 +25,24 @@ jobs:
         run: |
           set -euo pipefail
           swift --version
-          git ls-files --eol -- docs Sources/LoomCompiler/Docs | sed -n '1,10p'
-          git config --local core.autocrlf false
-          git -c core.autocrlf=false archive --format=tar HEAD -- docs Sources/LoomCompiler/Docs | tar -xf -
-          git ls-files --eol -- docs Sources/LoomCompiler/Docs | sed -n '1,10p'
-          git diff --exit-code -- docs Sources/LoomCompiler/Docs
+          root="$(cygpath -u "$RUNNER_TEMP")/lm"
+          mkdir -p "$root"
+          git -c core.autocrlf=false archive --format=tar HEAD | tar -xf - -C "$root"
+          cd "$root"
+          pwd
           python -c "from pathlib import Path; docs=[p.read_bytes() for d in ['Sources/LoomCompiler/Docs','docs'] for p in Path(d).rglob('*.md')]; assert docs and all(b'\\r\\n' not in b for b in docs); print(len(docs), 'Markdown files with LF checked')"
           export MSYS2_ARG_CONV_EXCL=/STACK:
-          swift test -Xlinker /STACK:8388608 --filter DocsExampleTests 2>&1 | tee docs.log
+          if ! swift build --build-tests -j 3 -Xlinker /STACK:8388608 > build.log 2>&1; then
+            tail -40 build.log
+            swift build --build-tests -j 2 -Xlinker /STACK:8388608 -v > verbose.log 2>&1 || { tail -50 verbose.log | cut -c1-500; exit 1; }
+          fi
+          swift test --skip-build -Xlinker /STACK:8388608 --filter DocsExampleTests 2>&1 | tee docs.log
           grep -E "testEveryLoomExampleOfTheDocumentationCompiles.*passed" docs.log
       - name: Check three independent observations of the CPU threshold
         shell: bash
         run: |
           set -euo pipefail
+          cd "$(cygpath -u "$RUNNER_TEMP")/lm"
           status=0
           for n in 1 2 3; do
             echo "Preview check $n"
