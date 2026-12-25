@@ -1,0 +1,33 @@
+name: Loom tests on macOS Intel
+on:
+  push:
+    branches: [ci/launch-3299]
+    paths: [.github/workflows/check-loom-mac.yml]
+permissions:
+  contents: read
+jobs:
+  tests:
+    if: github.repository == 'maximlafe/telegram-macos'
+    runs-on: macos-26-intel
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: maximlafe/Loom
+          ref: a7c2832e92d97f776c69ba68db1cb645f47cea16
+          persist-credentials: false
+      - name: Run LoomTests with the Mac SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d /Applications/Xcode_26.2.app ]]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer
+          fi
+          sw_vers
+          xcodebuild -version
+          swift --version
+          flags=(-Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types)
+          for target in LoomGeometry LoomCore LoomCompiler LoomCoreAnimation; do
+            swift build --target "$target" "${flags[@]}"
+          done
+          swift test --filter LoomTests "${flags[@]}"
